@@ -1,5 +1,5 @@
 --extra-index-url https://pypi.nvidia.com
-wyoming==1.11.0
+wyoming==1.12.0
 openai-whisper==20250625
 tensorrt_cu13_bindings~=11.5.0.63
 tensorrt_cu13_libs~=11.5.0.63
