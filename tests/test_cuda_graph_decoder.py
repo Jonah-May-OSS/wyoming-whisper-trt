@@ -254,3 +254,154 @@ class TestCrossKVInPlace:
         decoder = _StubCrossDecoder(module, shape)
         with pytest.raises(RuntimeError, match="enqueue"):
             decoder.compute_cross_kv(torch.ones(1, 4, 3))
+
+
+class _StubPrefillDecoder(TextDecoderTRTKVGraph):
+    """CPU stand-in for the stepwise prefill.
+
+    The body records the (token, position) each step sees and writes logits
+    that peak at ``token + 1``, the way the real body leaves the argmax in
+    ``_token`` and the position one further on.
+    """
+
+    def __init__(self, graph: object | None = None, vocab: int = 16) -> None:
+        nn.Module.__init__(self)
+        self.capacity = 8
+        self._graph = graph
+        self._capture_failed = graph is None
+        self._ready = True
+        self._host_pos = 0
+        self._token = torch.zeros(1, 1, dtype=torch.int64)
+        self._pos = torch.zeros(1, dtype=torch.int64)
+        self._cross = torch.zeros(2, 1, 1, 3, 4)
+        self._cache = torch.full((2, 1, 1, 8, 4), 9.0)
+        self._logits = torch.zeros(1, 1, vocab, dtype=torch.float16)
+        self.seen: list[tuple[int, int]] = []
+
+    def _step_body(self) -> None:
+        token, pos = int(self._token.item()), int(self._pos.item())
+        self.seen.append((token, pos))
+        self._cache[:, :, :, pos, :] = float(token)
+        self._logits.zero_()
+        self._logits[0, 0, token + 1] = 1.0
+        self._token.fill_(token + 1)
+        self._pos.add_(1)
+
+
+class _BodyGraph:
+    """A 'captured graph' whose replay runs the decoder's body."""
+
+    def __init__(self) -> None:
+        self.decoder: _StubPrefillDecoder | None = None
+        self.replays = 0
+
+    def replay(self) -> None:
+        self.replays += 1
+        assert self.decoder is not None
+        _StubPrefillDecoder._step_body(self.decoder)
+
+
+class TestPrefillBySteps:
+    """Priming the cache through the step engine instead of a prefill engine."""
+
+    @pytest.mark.parametrize("captured", [True, False])
+    def test_feeds_each_prompt_token_at_its_position(self, captured: bool) -> None:
+        graph = _BodyGraph() if captured else None
+        decoder = _StubPrefillDecoder(graph=graph)
+        if graph is not None:
+            graph.decoder = decoder
+        decoder._pos.fill_(5)  # stale state from a previous utterance
+        logits = decoder.prefill_by_steps([3, 1, 4], torch.zeros(2, 1, 1, 3, 4))
+        assert decoder.seen == [(3, 0), (1, 1), (4, 2)]
+        if graph is not None:
+            assert graph.replays == 3
+        # Logits of the last prompt token, as float, shaped like prefill's row.
+        assert logits.dtype == torch.float32
+        assert logits.shape == (1, 1, 16)
+        assert int(logits.argmax(dim=-1)[0, -1]) == 5
+        # Ready to step: position and host counter follow the prompt.
+        assert decoder._host_pos == 3
+        assert int(decoder._pos.item()) == 3
+
+    def test_keeps_a_copy_of_the_sot_logits(self) -> None:
+        decoder = _StubPrefillDecoder()
+        decoder.prefill_by_steps([3, 1, 4], torch.zeros(2, 1, 1, 3, 4))
+        # The stub's logits peak at token + 1: the first token (sot) was 3.
+        first = decoder.first_logits
+        assert first is not None
+        assert first.dtype == torch.float32
+        assert first.shape == (1, 1, 16)
+        assert int(first.argmax(dim=-1)[0, -1]) == 4
+        # A copy, not a view the later steps overwrote.
+        assert first.data_ptr() != decoder._logits.data_ptr()
+
+    def test_clears_the_stale_cache_tail(self) -> None:
+        decoder = _StubPrefillDecoder()
+        decoder.prefill_by_steps([2], torch.zeros(2, 1, 1, 3, 4))
+        assert torch.all(decoder._cache[:, :, :, 1:, :] == 0)
+
+    def test_copies_cross_kv_into_the_static_buffer(self) -> None:
+        decoder = _StubPrefillDecoder()
+        cross = torch.ones(2, 1, 1, 3, 4)
+        decoder.prefill_by_steps([2], cross)
+        assert torch.equal(decoder._cross, cross)
+
+    def test_an_empty_prompt_is_an_error(self) -> None:
+        with pytest.raises(ValueError, match="prompt token"):
+            _StubPrefillDecoder().prefill_by_steps([], torch.zeros(2, 1, 1, 3, 4))
+
+
+class TestPrefillEngineLoading:
+    """The graph decoder loads the prefill engine unless told to skip it."""
+
+    @pytest.fixture(autouse=True)
+    def _restore_flag(self):
+        flag = WhisperTRTBuilder.load_prefill_engine
+        yield
+        WhisperTRTBuilder.load_prefill_engine = flag
+
+    def _load(self, monkeypatch: pytest.MonkeyPatch, mode: str) -> tuple[object, list]:
+        import whisper_trt.model as model_mod
+
+        loaded: list[str] = []
+
+        def fake_load(checkpoint, key, name, device_memory):
+            loaded.append(key)
+            return object()
+
+        monkeypatch.setattr(model_mod, "_load_engine_module", fake_load)
+        monkeypatch.setattr(
+            WhisperTRTBuilder,
+            "_load_text_decoder_state",
+            classmethod(lambda c, ck, d: None),
+        )
+        monkeypatch.setattr(model_mod.TextDecoderTRTKVGraph, "__init__", _capture_init)
+        monkeypatch.setattr(model_mod.TextDecoderTRTKV, "__init__", _capture_init)
+        decoder = WhisperTRTBuilder._load_text_decoder({"decoder_mode": mode}, None)
+        return decoder, loaded
+
+    def test_flag_defaults_to_loading_it(self) -> None:
+        assert WhisperTRTBuilder.__dict__["load_prefill_engine"] is True
+
+    def test_graph_mode_skips_it_when_told(self, monkeypatch) -> None:
+        WhisperTRTBuilder.load_prefill_engine = False
+        decoder, loaded = self._load(monkeypatch, "kv_graph")
+        assert "prefill_engine" not in loaded
+        assert decoder.engines.prefill is None
+
+    def test_graph_mode_loads_it_when_enabled(self, monkeypatch) -> None:
+        WhisperTRTBuilder.load_prefill_engine = True
+        decoder, loaded = self._load(monkeypatch, "kv_graph")
+        assert "prefill_engine" in loaded
+        assert decoder.engines.prefill is not None
+
+    def test_dynamic_kv_mode_always_loads_it(self, monkeypatch) -> None:
+        WhisperTRTBuilder.load_prefill_engine = False
+        decoder, loaded = self._load(monkeypatch, "kv")
+        assert "prefill_engine" in loaded
+        assert decoder.engines.prefill is not None
+
+
+def _capture_init(self, engines, state, dims) -> None:
+    nn.Module.__init__(self)
+    self.engines = engines

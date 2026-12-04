@@ -103,32 +103,43 @@ class TestDynamicKV:
 
 
 class _FakeGraph(_FakeKV):
-    """CUDA-graph decoder."""
+    """CUDA-graph decoder, with or without a prefill engine."""
 
-    def __init__(self, sot_logits: torch.Tensor, last: torch.Tensor) -> None:
+    def __init__(
+        self, sot_logits: torch.Tensor, last: torch.Tensor, prefill_engine: bool
+    ) -> None:
         super().__init__(sot_logits, last)
+        self.engines = type("E", (), {"prefill": object() if prefill_engine else None})
+        self.first_logits: torch.Tensor | None = None
         self.began = False
+
+    def prefill_by_steps(self, ids: list[int], cross_kv: torch.Tensor) -> Any:
+        self.prefills.append(list(ids))
+        self.first_logits = self.sot_logits
+        return self.last
 
     def begin(self, *args: Any) -> None:
         self.began = True
 
 
 class TestGraph:
-    def test_silence_at_sot_is_suppressed(self) -> None:
-        decoder = _FakeGraph(SILENT, SPEECH)
+    @pytest.mark.parametrize("prefill_engine", [True, False])
+    def test_silence_at_sot_is_suppressed(self, prefill_engine: bool) -> None:
+        decoder = _FakeGraph(SILENT, SPEECH, prefill_engine)
         text, _, _ = _model(decoder)._decode_sequence_kv_graph(_Tok(), _request(0.6))
         assert text == ""
         assert not decoder.began
-        assert decoder.prefills == [[SOT]]
+        if prefill_engine:
+            assert decoder.prefills == [[SOT]]
 
     def test_speech_at_sot_prefills_the_whole_prompt(self) -> None:
-        decoder = _FakeGraph(SPEECH, SPEECH)
+        decoder = _FakeGraph(SPEECH, SPEECH, prefill_engine=True)
         _model(decoder)._decode_sequence_kv_graph(_Tok(), _request(0.6))
         assert decoder.prefills == [[SOT], [SOT, LANG]]
         assert decoder.began
 
     def test_disabled_check_costs_no_extra_prefill(self) -> None:
-        decoder = _FakeGraph(SILENT, SPEECH)
+        decoder = _FakeGraph(SILENT, SPEECH, prefill_engine=True)
         _model(decoder)._decode_sequence_kv_graph(_Tok(), _request(None))
         assert decoder.prefills == [[SOT, LANG]]
 
