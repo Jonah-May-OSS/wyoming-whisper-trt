@@ -503,8 +503,12 @@ class TextDecoderTRTKVGraph(nn.Module):
         table[:, cap] = 0.0
         self._mask_table = table.to(device=device, dtype=self._mask_row.dtype)
 
+        # A transposed *view*, not a copy: the matmul hands cuBLAS the
+        # transpose flag instead. ``.contiguous()`` here kept a second
+        # n_vocab x n_state table resident (50.6 MiB on base.en, the same size
+        # as the embedding itself) for no measurable speed gain.
         weight = self.token_embedding.weight.to(device)
-        self._weight_t = torch.transpose(weight, 0, 1).contiguous()
+        self._weight_t = torch.transpose(weight, 0, 1)
 
         context = self.engines.step.context
         _bind_tensor(context, "x", self._x, shape=True)
