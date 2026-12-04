@@ -323,6 +323,18 @@ class TestPrefillBySteps:
         assert decoder._host_pos == 3
         assert int(decoder._pos.item()) == 3
 
+    def test_keeps_a_copy_of_the_sot_logits(self) -> None:
+        decoder = _StubPrefillDecoder()
+        decoder.prefill_by_steps([3, 1, 4], torch.zeros(2, 1, 1, 3, 4))
+        # The stub's logits peak at token + 1: the first token (sot) was 3.
+        first = decoder.first_logits
+        assert first is not None
+        assert first.dtype == torch.float32
+        assert first.shape == (1, 1, 16)
+        assert int(first.argmax(dim=-1)[0, -1]) == 4
+        # A copy, not a view the later steps overwrote.
+        assert first.data_ptr() != decoder._logits.data_ptr()
+
     def test_clears_the_stale_cache_tail(self) -> None:
         decoder = _StubPrefillDecoder()
         decoder.prefill_by_steps([2], torch.zeros(2, 1, 1, 3, 4))

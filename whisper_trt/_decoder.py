@@ -41,7 +41,8 @@ class DecodeRequest:
     audio_features: Tensor
     stream: bool
     # When set, decode returns empty text if the probability of the
-    # ``<|nospeech|>`` token at the first decode position meets this threshold.
+    # ``<|nospeech|>`` token at the ``<|startoftranscript|>`` position meets
+    # this threshold.
     # ``None`` disables the check. See ``WhisperTRT._is_no_speech``.
     no_speech_threshold: float | None = None
 
@@ -471,6 +472,8 @@ class TextDecoderTRTKVGraph(nn.Module):
         # Whether the cross-K/V engine can write into ``_cross`` directly;
         # decided on first use, once the engine and the buffer can be compared.
         self._cross_in_place: bool | None = None
+        # Set by prefill_by_steps: logits after the first prompt token.
+        self.first_logits: Tensor | None = None
 
     # -- setup ---------------------------------------------------------------
     def _allocate(self, device: torch.device) -> None:
@@ -674,12 +677,18 @@ class TextDecoderTRTKVGraph(nn.Module):
             self._cross.copy_(cross_kv)
         self._cache.zero_()
         self._pos.zero_()
-        for token in prompt_ids:
+        self.first_logits = None
+        for i, token in enumerate(prompt_ids):
             self._token.fill_(token)
             if self._graph is not None:
                 self._graph.replay()
             else:
                 self._step_body()
+            if i == 0:
+                # Logits at the first prompt token (``<|startoftranscript|>``):
+                # where Whisper reads the no-speech probability.
+                # A copy: the next replay overwrites ``_logits`` in place.
+                self.first_logits = self._logits.to(torch.float32, copy=True)
         self._host_pos = len(prompt_ids)
         return self._logits.float()
 
