@@ -207,7 +207,7 @@ docker compose -f docker-compose-github-igpu.yaml up -d  # Jetson iGPU
 
 Those are the only variables the entrypoint reads. Every other server flag is
 set by appending arguments to the container command, which the entrypoint
-forwards — `--no-cuda-graphs`, `--initial-prompt`, `--max-workspace-mb`,
+forwards — `--no-cuda-graphs`, `--no-prefill-engine`, `--initial-prompt`, `--max-workspace-mb`,
 `--streaming` and `--debug` have no environment variable of their own:
 
 ```yaml
@@ -301,6 +301,20 @@ Two things worth knowing:
 
 It has no effect with `DECODER_MODE=simple`, whose engine changes shape every
 token.
+
+**Trading latency for VRAM.** The prompt-prefill engine carries a second copy
+of every decoder weight. `--no-prefill-engine` skips loading it and primes the
+graph decoder's cache by replaying one step per prompt token instead.
+Transcripts are unchanged, and no rebuild is needed. On an RTX 4070 Ti:
+
+| Model | VRAM saved | Added latency per request |
+|---|---|---|
+| `base.en` | 108 MiB | ~1.5 ms |
+| `small.en` | 254 MiB | ~5 ms |
+
+Larger models save more (by weight size, ~0.7 GB on `medium` and ~1.5 GB on
+`large-v3`) and pay a proportionally larger step cost. Leave it on unless the
+card is short on memory.
 
 ### Compute types and int8
 

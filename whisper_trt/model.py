@@ -666,14 +666,21 @@ class WhisperTRT(nn.Module):
 
         cross_kv = decoder.compute_cross_kv(request.audio_features)
         prompt_ids = request.out_tokens[0, : request.prompt_len].tolist()
-        logits, self_kv = decoder.prefill(prompt_ids, cross_kv)
+        if decoder.engines.prefill is None:
+            # Stepwise prefill leaves the cache primed and the next token on
+            # the device, so there is no begin() to call.
+            logits = decoder.prefill_by_steps(prompt_ids, cross_kv)
+            self_kv = None
+        else:
+            logits, self_kv = decoder.prefill(prompt_ids, cross_kv)
 
         # Same position Whisper evaluates for no-speech as the dynamic path.
         if self._is_no_speech(tokenizer, logits, request.no_speech_threshold):
             return "", [], time.perf_counter() - decode_start
 
         next_token_id = int(logits.argmax(dim=-1)[0, -1].item())
-        decoder.begin(cross_kv, self_kv, request.prompt_len, next_token_id)
+        if self_kv is not None:
+            decoder.begin(cross_kv, self_kv, request.prompt_len, next_token_id)
 
         last_token_id = -1
         while request.cur_len < request.max_len:
@@ -1087,6 +1094,17 @@ class WhisperTRTBuilder:
     # Ignored by decoder_mode "simple", whose engine re-runs the whole prefix
     # and therefore changes shape every token.
     cuda_graphs: bool = True
+    # Whether the CUDA-graph decoder loads the prompt-prefill engine. On by
+    # default. That engine holds a second copy of every decoder weight
+    # (measured: -108 MiB on base.en, -254 MiB on small.en when skipped;
+    # ~0.7 GB on medium, ~1.5 GB on large-v3 by weight size). Without it the
+    # graph decoder primes the cache by replaying its step once per prompt
+    # token: same transcripts, but slower (+1.5 ms on base.en, +5 ms on
+    # small.en per request on an RTX 4070 Ti). Turn it off
+    # (--no-prefill-engine) only when VRAM matters more than latency. The
+    # engine is still built and kept in the checkpoint, so this is a pure
+    # load-time switch. The non-graph "kv" decoder always loads it.
+    load_prefill_engine: bool = True
     # Per-engine TensorRT *build-time* scratch budget. This is a ceiling on the
     # workspace a layer may use during tactic search, not a runtime allocation
     # — TensorRT reserves only what each engine actually needs (well under this
@@ -1679,10 +1697,13 @@ class WhisperTRTBuilder:
         cross_kv_engine = _load_engine_module(
             checkpoint, "cross_kv_engine", "cross_kv", device_memory
         )
-        prefill_engine = _load_engine_module(
-            checkpoint, "prefill_engine", "prefill", device_memory
-        )
-        if checkpoint.get("decoder_mode") == "kv_graph":
+        is_graph = checkpoint.get("decoder_mode") == "kv_graph"
+        prefill_engine = None
+        if not is_graph or cls.load_prefill_engine:
+            prefill_engine = _load_engine_module(
+                checkpoint, "prefill_engine", "prefill", device_memory
+            )
+        if is_graph:
             graph_step_engine = _load_engine_module(
                 checkpoint,
                 "decoder_step_graph_engine",

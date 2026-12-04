@@ -357,6 +357,21 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--no-prefill-engine",
+        dest="prefill_engine",
+        action="store_false",
+        help=(
+            "Skip loading the prompt-prefill engine with the CUDA-graph "
+            "decoder. Saves VRAM (it duplicates every decoder weight: "
+            "~108 MiB on base.en, ~254 MiB on small.en, ~1.5 GB on "
+            "large-v3) but adds latency, since the cache is then primed by "
+            "replaying one decoder step per prompt token (+1.5 ms on "
+            "base.en, +5 ms on small.en). Transcripts are unchanged. No "
+            "rebuild either way; ignored with --no-cuda-graphs or "
+            "--decoder-mode simple, which always load it."
+        ),
+    )
+    parser.add_argument(
         "--max-workspace-mb",
         type=int,
         default=None,
@@ -504,6 +519,7 @@ async def main() -> None:
     # keys the cache on the decoder mode).
     WhisperTRTBuilder.decoder_mode = args.decoder_mode
     WhisperTRTBuilder.cuda_graphs = args.cuda_graphs
+    WhisperTRTBuilder.load_prefill_engine = args.prefill_engine
     logger.debug(
         "Decoder mode set to '%s' (cuda_graphs=%s -> engines '%s').",
         args.decoder_mode,
