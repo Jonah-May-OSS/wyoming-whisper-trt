@@ -388,7 +388,10 @@ class TextDecoderTRTKV(nn.Module):
         pos = self.positional_embedding[:prompt_len].to(device)
         hidden_in = self.token_embedding(tokens).to(device) + pos
         mask = cast(Tensor, self.mask)[:prompt_len, :prompt_len].to(device)
-        last_hidden, self_kv = self.engines.prefill(hidden_in, cross_kv, mask)
+        prefill = self.engines.prefill
+        if prefill is None:  # the dynamic-KV decoder always loads it
+            raise RuntimeError("No prefill engine loaded.")
+        last_hidden, self_kv = prefill(hidden_in, cross_kv, mask)
         last_hidden = self.ln(last_hidden)
         weight = self.token_embedding.weight.to(device)
         logits = (last_hidden.to(weight.dtype) @ torch.transpose(weight, 0, 1)).float()
