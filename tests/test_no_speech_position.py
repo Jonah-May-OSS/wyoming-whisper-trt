@@ -57,7 +57,8 @@ def _request(threshold: float | None) -> DecodeRequest:
     )
 
 
-def _model(decoder: Any) -> WhisperTRT:
+def _model(decoder: Any) -> Any:
+    # Any: the stub tokenizer and decoders only implement what each path uses.
     model = WhisperTRT.__new__(WhisperTRT)
     nn.Module.__init__(model)
     model.decoder = decoder
