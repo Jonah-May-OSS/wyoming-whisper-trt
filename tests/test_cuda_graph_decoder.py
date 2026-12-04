@@ -136,3 +136,121 @@ class TestCapacity:
 
     def test_a_zero_capacity_decoder_never_steps(self) -> None:
         assert not _StubGraphDecoder(capacity=0).can_step()
+
+
+class _FakeContext:
+    """Records what the decoder binds and enqueues on the cross-K/V engine."""
+
+    def __init__(self, out_shape: tuple[int, ...], enqueue_ok: bool = True) -> None:
+        self.out_shape = out_shape
+        self.enqueue_ok = enqueue_ok
+        self.shapes: dict[str, tuple[int, ...]] = {}
+        self.addresses: dict[str, int] = {}
+        self.enqueues = 0
+
+    def set_input_shape(self, name: str, shape: tuple[int, ...]) -> bool:
+        self.shapes[name] = shape
+        return True
+
+    def set_tensor_address(self, name: str, address: int) -> bool:
+        self.addresses[name] = address
+        return True
+
+    def get_tensor_shape(self, name: str) -> tuple[int, ...]:
+        return self.out_shape
+
+    def execute_async_v3(self, stream: int) -> bool:
+        self.enqueues += 1
+        return self.enqueue_ok
+
+
+class _FakeCrossKV:
+    """A TRTModule-shaped cross-K/V engine; calling it is the fallback path."""
+
+    def __init__(self, context: _FakeContext, dtypes: dict[str, torch.dtype]) -> None:
+        self.input_names = ["xa"]
+        self.output_names = ["cross_kv"]
+        self.context = context
+        self.engine = dtypes
+        self.calls = 0
+
+    def __call__(self, xa: torch.Tensor) -> torch.Tensor:
+        self.calls += 1
+        return torch.full(self.context.out_shape, 3.0)
+
+
+class _Engines:
+    def __init__(self, cross_kv: _FakeCrossKV) -> None:
+        self.cross_kv = cross_kv
+
+
+class _StubCrossDecoder(TextDecoderTRTKVGraph):
+    """Only the state compute_cross_kv touches, on the CPU."""
+
+    def __init__(self, module: _FakeCrossKV, cross_shape: tuple[int, ...]) -> None:
+        nn.Module.__init__(self)
+        self.engines = _Engines(module)
+        self._ready = True
+        self._cross = torch.zeros(cross_shape)
+        self._cross_in_place = None
+
+
+@pytest.fixture
+def _no_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve engine dtypes from the fake and stand in for the CUDA stream."""
+    monkeypatch.setattr(
+        "whisper_trt._decoder._engine_torch_dtype", lambda engine, name: engine[name]
+    )
+
+    class _Stream:
+        cuda_stream = 0
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: _Stream())
+
+
+_FP32 = {"xa": torch.float32, "cross_kv": torch.float32}
+
+
+@pytest.mark.usefixtures("_no_device")
+class TestCrossKVInPlace:
+    """Cross K/V goes straight into the step graph's buffer, not via a copy."""
+
+    def test_the_engine_writes_into_the_static_buffer(self) -> None:
+        shape = (2, 1, 4, 3)
+        module = _FakeCrossKV(_FakeContext(shape), _FP32)
+        decoder = _StubCrossDecoder(module, shape)
+        xa = torch.ones(1, 4, 3)
+        out = decoder.compute_cross_kv(xa)
+        assert out.data_ptr() == decoder._cross.data_ptr()
+        assert module.context.addresses["cross_kv"] == decoder._cross.data_ptr()
+        assert module.context.shapes["xa"] == (1, 4, 3)
+        assert module.context.enqueues == 1
+        assert module.calls == 0
+
+    def test_a_dtype_mismatch_takes_the_module_path(self) -> None:
+        """An FP16-output engine must not be pointed at an FP32 buffer."""
+        shape = (2, 1, 4, 3)
+        module = _FakeCrossKV(
+            _FakeContext(shape), {"xa": torch.float32, "cross_kv": torch.float16}
+        )
+        decoder = _StubCrossDecoder(module, shape)
+        out = decoder.compute_cross_kv(torch.ones(1, 4, 3))
+        assert module.calls == 1
+        assert module.context.enqueues == 0
+        assert out.data_ptr() != decoder._cross.data_ptr()
+        # Decided once: later utterances skip the check.
+        assert decoder._cross_in_place is False
+
+    def test_a_shape_mismatch_takes_the_module_path(self) -> None:
+        module = _FakeCrossKV(_FakeContext((2, 1, 5, 3)), _FP32)
+        decoder = _StubCrossDecoder(module, (2, 1, 4, 3))
+        decoder.compute_cross_kv(torch.ones(1, 5, 3))
+        assert module.calls == 1
+        assert module.context.enqueues == 0
+
+    def test_a_refused_enqueue_raises(self) -> None:
+        shape = (2, 1, 4, 3)
+        module = _FakeCrossKV(_FakeContext(shape, enqueue_ok=False), _FP32)
+        decoder = _StubCrossDecoder(module, shape)
+        with pytest.raises(RuntimeError, match="enqueue"):
+            decoder.compute_cross_kv(torch.ones(1, 4, 3))
