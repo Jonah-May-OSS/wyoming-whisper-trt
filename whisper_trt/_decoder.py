@@ -464,6 +464,9 @@ class TextDecoderTRTKVGraph(nn.Module):
         self._capture_failed = False
         self._ready = False
         self._host_pos = 0
+        # Whether the cross-K/V engine can write into ``_cross`` directly;
+        # decided on first use, once the engine and the buffer can be compared.
+        self._cross_in_place: bool | None = None
 
     # -- setup ---------------------------------------------------------------
     def _allocate(self, device: torch.device) -> None:
@@ -560,8 +563,47 @@ class TextDecoderTRTKVGraph(nn.Module):
     # -- per-utterance API ---------------------------------------------------
     @torch.no_grad()
     def compute_cross_kv(self, xa: Tensor) -> Tensor:
-        """Project encoder features into cached cross K/V (once per utterance)."""
-        return self.engines.cross_kv(xa)
+        """Project encoder features into cross K/V (once per utterance).
+
+        The step graph reads cross K/V from the static ``_cross`` buffer, so the
+        engine writes there directly. Going through ``TRTModule.__call__``
+        instead allocates a fresh output each utterance, and ``begin`` then
+        copies it into ``_cross``: the same 2 x layers x n_audio_ctx x n_state
+        tensor twice (36 MiB on base.en in FP32), with the spare one parked in
+        torch's cache between requests. Engines whose output does not match the
+        buffer exactly take the original path.
+        """
+        if not self._ready:
+            self._allocate(xa.device)
+        module = self.engines.cross_kv
+        if self._cross_in_place is None:
+            self._cross_in_place = self._cross_kv_fits_buffer(module, xa)
+        if not self._cross_in_place:
+            return module(xa)
+        context = module.context
+        held = xa.contiguous()
+        out_name = module.output_names[0]
+        _bind_tensor(context, module.input_names[0], held, shape=True)
+        if tuple(context.get_tensor_shape(out_name)) != tuple(self._cross.shape):
+            return module(xa)
+        _bind_tensor(context, out_name, self._cross)
+        if not context.execute_async_v3(torch.cuda.current_stream().cuda_stream):
+            raise RuntimeError("TensorRT failed to enqueue the cross-K/V engine.")
+        return self._cross
+
+    def _cross_kv_fits_buffer(self, module: Any, xa: Tensor) -> bool:
+        """True when the cross-K/V engine's I/O lines up with ``_cross``."""
+        inputs = getattr(module, "input_names", None)
+        outputs = getattr(module, "output_names", None)
+        if not inputs or not outputs or len(inputs) != 1 or len(outputs) != 1:
+            return False
+        if not hasattr(module, "context"):
+            return False
+        engine = module.engine
+        return (
+            _engine_torch_dtype(engine, outputs[0]) == self._cross.dtype
+            and _engine_torch_dtype(engine, inputs[0]) == xa.dtype
+        )
 
     @torch.no_grad()
     def prefill(self, prompt_ids: list[int], cross_kv: Tensor) -> tuple[Tensor, Tensor]:
@@ -608,7 +650,8 @@ class TextDecoderTRTKVGraph(nn.Module):
                     err,
                 )
 
-        self._cross.copy_(cross_kv)
+        if cross_kv.data_ptr() != self._cross.data_ptr():
+            self._cross.copy_(cross_kv)
         # Zero rather than leave stale K/V: the mask makes the tail unreachable,
         # but an inf or NaN left by a previous utterance would still poison the
         # softmax through -inf + inf.
