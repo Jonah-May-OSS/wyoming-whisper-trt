@@ -695,14 +695,28 @@ class WhisperTRT(nn.Module):
 
         cross_kv = decoder.compute_cross_kv(request.audio_features)
         prompt_ids = request.out_tokens[0, : request.prompt_len].tolist()
-        logits, self_kv = decoder.prefill(prompt_ids, cross_kv)
-
-        # Same position Whisper evaluates for no-speech as the dynamic path.
-        if self._is_no_speech(tokenizer, logits, request.no_speech_threshold):
-            return "", [], time.perf_counter() - decode_start
+        if decoder.engines.prefill is None:
+            # Stepwise prefill leaves the cache primed and the next token on
+            # the device, so there is no begin() to call. It also keeps the
+            # logits at the sot token, which is all the no-speech check needs.
+            logits = decoder.prefill_by_steps(prompt_ids, cross_kv)
+            self_kv = None
+            if self._is_no_speech(
+                tokenizer, decoder.first_logits, request.no_speech_threshold
+            ):
+                return "", [], time.perf_counter() - decode_start
+        else:
+            if self._no_speech_enabled(tokenizer, request.no_speech_threshold):
+                sot_logits, _ = decoder.prefill(prompt_ids[:1], cross_kv)
+                if self._is_no_speech(
+                    tokenizer, sot_logits, request.no_speech_threshold
+                ):
+                    return "", [], time.perf_counter() - decode_start
+            logits, self_kv = decoder.prefill(prompt_ids, cross_kv)
 
         next_token_id = int(logits.argmax(dim=-1)[0, -1].item())
-        decoder.begin(cross_kv, self_kv, request.prompt_len, next_token_id)
+        if self_kv is not None:
+            decoder.begin(cross_kv, self_kv, request.prompt_len, next_token_id)
 
         last_token_id = -1
         while request.cur_len < request.max_len:
@@ -747,19 +761,19 @@ class WhisperTRT(nn.Module):
         chunks: list[str] = []
         decode_start = time.perf_counter()
 
+        if self._no_speech_enabled(tokenizer, request.no_speech_threshold):
+            # The engine returns the final position only; a one-token prefix
+            # (just sot) puts the sot position last.
+            sot_logits = self.logits(request.out_tokens[:, :1], request.audio_features)
+            if self._is_no_speech(tokenizer, sot_logits, request.no_speech_threshold):
+                return "", [], time.perf_counter() - decode_start
+
         last_token_id = -1
-        first_step = True
         for _ in range(request.cur_len, request.max_len):
             token_logits = self.logits(
                 request.out_tokens[:, : request.cur_len],
                 request.audio_features,
             )
-            if first_step:
-                first_step = False
-                if self._is_no_speech(
-                    tokenizer, token_logits, request.no_speech_threshold
-                ):
-                    return "", [], time.perf_counter() - decode_start
             # One GPU->CPU sync per token; reuse the int for the buffer write
             # and the stop check rather than reading the tensor back twice.
             last_token_id = int(token_logits.argmax(dim=-1)[0, -1].item())
@@ -797,12 +811,15 @@ class WhisperTRT(nn.Module):
         chunks: list[str] = []
         decode_start = time.perf_counter()
         decoder = cast(TextDecoderTRTKV, self.decoder)
-        logits, self_kv, cross_kv = self._prime_cache(request)
-
-        # ``logits`` here predict the first generated token, so this is the
-        # position Whisper evaluates for no-speech (see _is_no_speech).
-        if self._is_no_speech(tokenizer, logits, request.no_speech_threshold):
-            return "", [], time.perf_counter() - decode_start
+        if self._no_speech_enabled(tokenizer, request.no_speech_threshold):
+            cross_kv = decoder.compute_cross_kv(request.audio_features)
+            sot_logits, _ = decoder.prefill([tokenizer.sot], cross_kv)
+            if self._is_no_speech(tokenizer, sot_logits, request.no_speech_threshold):
+                return "", [], time.perf_counter() - decode_start
+            prompt_ids = request.out_tokens[0, : request.prompt_len].tolist()
+            logits, self_kv = decoder.prefill(prompt_ids, cross_kv)
+        else:
+            logits, self_kv, cross_kv = self._prime_cache(request)
 
         last_token_id = -1
         while request.cur_len < request.max_len:
@@ -967,29 +984,47 @@ class WhisperTRT(nn.Module):
         return ["en"]
 
     @staticmethod
+    def _no_speech_enabled(
+        tokenizer: SupportsNoSpeech, threshold: float | None
+    ) -> bool:
+        """Whether the no-speech check will run (so its logits are worth computing)."""
+        return (
+            threshold is not None and getattr(tokenizer, "no_speech", None) is not None
+        )
+
+    @staticmethod
     def _is_no_speech(
         tokenizer: SupportsNoSpeech,
-        first_logits: Tensor,
+        sot_logits: Tensor | None,
         threshold: float | None,
     ) -> bool:
         """Whether the audio is silence/non-speech per the ``<|nospeech|>`` token.
 
-        Whisper emits a dedicated ``<|nospeech|>`` token whose probability at the
-        first decode position estimates how likely the window contains no speech.
-        Greedy decoding never selects it (a real token always outscores it), so
-        on silence the model instead hallucinates plausible-looking text
-        ("www.mooji.org", "Thank you for watching", ...). Gating on this
-        probability — as upstream ``whisper.transcribe`` does — suppresses those
-        phantom transcripts. Returns ``False`` when the check is disabled
-        (``threshold is None``) or the tokenizer lacks the token.
+        Whisper emits a dedicated ``<|nospeech|>`` token whose probability
+        estimates how likely the window contains no speech. Greedy decoding
+        never selects it (a real token always outscores it), so on silence the
+        model instead hallucinates plausible-looking text ("www.mooji.org",
+        "Thank you for watching", ...). Gating on this probability -- as
+        upstream ``whisper.transcribe`` does -- suppresses those phantom
+        transcripts.
+
+        ``sot_logits`` must be the logits *at* ``<|startoftranscript|>`` (the
+        prediction of the token after it), shaped ``[1, n, n_vocab]`` with that
+        position last. That is where upstream reads it (``logits[:,
+        sot_index]``) and where the model was trained to put the signal: at the
+        last prompt token the same probability sits near 1e-4 even on pure
+        silence, so the check never fires.
+
+        Returns ``False`` when the check is disabled (``threshold is None``),
+        the tokenizer lacks the token, or there are no logits.
         """
-        if threshold is None:
+        if sot_logits is None or not WhisperTRT._no_speech_enabled(
+            tokenizer, threshold
+        ):
             return False
-        no_speech_id = getattr(tokenizer, "no_speech", None)
-        if no_speech_id is None:
-            return False
-        probs = torch.softmax(first_logits[0, -1, :].float(), dim=-1)
-        return float(probs[no_speech_id].item()) >= threshold
+        no_speech_id = tokenizer.no_speech
+        probs = torch.softmax(sot_logits[0, -1, :].float(), dim=-1)
+        return float(probs[no_speech_id].item()) >= cast(float, threshold)
 
     @staticmethod
     def _decode_tokens(tokenizer: Tokenizer, tokens: torch.Tensor) -> str:
@@ -1116,6 +1151,17 @@ class WhisperTRTBuilder:
     # Ignored by decoder_mode "simple", whose engine re-runs the whole prefix
     # and therefore changes shape every token.
     cuda_graphs: bool = True
+    # Whether the CUDA-graph decoder loads the prompt-prefill engine. On by
+    # default. That engine holds a second copy of every decoder weight
+    # (measured: -108 MiB on base.en, -254 MiB on small.en when skipped;
+    # ~0.7 GB on medium, ~1.5 GB on large-v3 by weight size). Without it the
+    # graph decoder primes the cache by replaying its step once per prompt
+    # token: same transcripts, but slower (+1.5 ms on base.en, +5 ms on
+    # small.en per request on an RTX 4070 Ti). Turn it off
+    # (--no-prefill-engine) only when VRAM matters more than latency. The
+    # engine is still built and kept in the checkpoint, so this is a pure
+    # load-time switch. The non-graph "kv" decoder always loads it.
+    load_prefill_engine: bool = True
     # Per-engine TensorRT *build-time* scratch budget. This is a ceiling on the
     # workspace a layer may use during tactic search, not a runtime allocation
     # — TensorRT reserves only what each engine actually needs (well under this
@@ -1708,10 +1754,13 @@ class WhisperTRTBuilder:
         cross_kv_engine = _load_engine_module(
             checkpoint, "cross_kv_engine", "cross_kv", device_memory
         )
-        prefill_engine = _load_engine_module(
-            checkpoint, "prefill_engine", "prefill", device_memory
-        )
-        if checkpoint.get("decoder_mode") == "kv_graph":
+        is_graph = checkpoint.get("decoder_mode") == "kv_graph"
+        prefill_engine = None
+        if not is_graph or cls.load_prefill_engine:
+            prefill_engine = _load_engine_module(
+                checkpoint, "prefill_engine", "prefill", device_memory
+            )
+        if is_graph:
             graph_step_engine = _load_engine_module(
                 checkpoint,
                 "decoder_step_graph_engine",

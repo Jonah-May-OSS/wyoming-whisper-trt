@@ -6,6 +6,8 @@ behaves the same whether or not capture succeeded. The arithmetic itself is
 the engines' and is covered by the end-to-end test on the GPU runner.
 """
 
+from typing import Any
+
 import pytest
 import torch
 from torch import nn
@@ -136,3 +138,273 @@ class TestCapacity:
 
     def test_a_zero_capacity_decoder_never_steps(self) -> None:
         assert not _StubGraphDecoder(capacity=0).can_step()
+
+
+class _FakeContext:
+    """Records what the decoder binds and enqueues on the cross-K/V engine."""
+
+    def __init__(self, out_shape: tuple[int, ...], enqueue_ok: bool = True) -> None:
+        self.out_shape = out_shape
+        self.enqueue_ok = enqueue_ok
+        self.shapes: dict[str, tuple[int, ...]] = {}
+        self.addresses: dict[str, int] = {}
+        self.enqueues = 0
+
+    def set_input_shape(self, name: str, shape: tuple[int, ...]) -> bool:
+        self.shapes[name] = shape
+        return True
+
+    def set_tensor_address(self, name: str, address: int) -> bool:
+        self.addresses[name] = address
+        return True
+
+    def get_tensor_shape(self, name: str) -> tuple[int, ...]:
+        return self.out_shape
+
+    def execute_async_v3(self, stream: int) -> bool:
+        self.enqueues += 1
+        return self.enqueue_ok
+
+
+class _FakeCrossKV:
+    """A TRTModule-shaped cross-K/V engine; calling it is the fallback path."""
+
+    def __init__(self, context: _FakeContext, dtypes: dict[str, torch.dtype]) -> None:
+        self.input_names = ["xa"]
+        self.output_names = ["cross_kv"]
+        self.context = context
+        self.engine = dtypes
+        self.calls = 0
+
+    def __call__(self, xa: torch.Tensor) -> torch.Tensor:
+        self.calls += 1
+        return torch.full(self.context.out_shape, 3.0)
+
+
+class _Engines:
+    def __init__(self, cross_kv: _FakeCrossKV) -> None:
+        self.cross_kv = cross_kv
+
+
+class _StubCrossDecoder(TextDecoderTRTKVGraph):
+    """Only the state compute_cross_kv touches, on the CPU."""
+
+    def __init__(self, module: _FakeCrossKV, cross_shape: tuple[int, ...]) -> None:
+        nn.Module.__init__(self)
+        self.engines = _Engines(module)
+        self._ready = True
+        self._cross = torch.zeros(cross_shape)
+        self._cross_in_place = None
+
+
+@pytest.fixture
+def _no_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve engine dtypes from the fake and stand in for the CUDA stream."""
+    monkeypatch.setattr(
+        "whisper_trt._decoder._engine_torch_dtype", lambda engine, name: engine[name]
+    )
+
+    class _Stream:
+        cuda_stream = 0
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: _Stream())
+
+
+_FP32 = {"xa": torch.float32, "cross_kv": torch.float32}
+
+
+@pytest.mark.usefixtures("_no_device")
+class TestCrossKVInPlace:
+    """Cross K/V goes straight into the step graph's buffer, not via a copy."""
+
+    def test_the_engine_writes_into_the_static_buffer(self) -> None:
+        shape = (2, 1, 4, 3)
+        module = _FakeCrossKV(_FakeContext(shape), _FP32)
+        decoder = _StubCrossDecoder(module, shape)
+        xa = torch.ones(1, 4, 3)
+        out = decoder.compute_cross_kv(xa)
+        assert out.data_ptr() == decoder._cross.data_ptr()
+        assert module.context.addresses["cross_kv"] == decoder._cross.data_ptr()
+        assert module.context.shapes["xa"] == (1, 4, 3)
+        assert module.context.enqueues == 1
+        assert module.calls == 0
+
+    def test_a_dtype_mismatch_takes_the_module_path(self) -> None:
+        """An FP16-output engine must not be pointed at an FP32 buffer."""
+        shape = (2, 1, 4, 3)
+        module = _FakeCrossKV(
+            _FakeContext(shape), {"xa": torch.float32, "cross_kv": torch.float16}
+        )
+        decoder = _StubCrossDecoder(module, shape)
+        out = decoder.compute_cross_kv(torch.ones(1, 4, 3))
+        assert module.calls == 1
+        assert module.context.enqueues == 0
+        assert out.data_ptr() != decoder._cross.data_ptr()
+        # Decided once: later utterances skip the check.
+        assert decoder._cross_in_place is False
+
+    def test_a_shape_mismatch_takes_the_module_path(self) -> None:
+        module = _FakeCrossKV(_FakeContext((2, 1, 5, 3)), _FP32)
+        decoder = _StubCrossDecoder(module, (2, 1, 4, 3))
+        decoder.compute_cross_kv(torch.ones(1, 5, 3))
+        assert module.calls == 1
+        assert module.context.enqueues == 0
+
+    def test_a_refused_enqueue_raises(self) -> None:
+        shape = (2, 1, 4, 3)
+        module = _FakeCrossKV(_FakeContext(shape, enqueue_ok=False), _FP32)
+        decoder = _StubCrossDecoder(module, shape)
+        with pytest.raises(RuntimeError, match="enqueue"):
+            decoder.compute_cross_kv(torch.ones(1, 4, 3))
+
+
+class _StubPrefillDecoder(TextDecoderTRTKVGraph):
+    """CPU stand-in for the stepwise prefill.
+
+    The body records the (token, position) each step sees and writes logits
+    that peak at ``token + 1``, the way the real body leaves the argmax in
+    ``_token`` and the position one further on.
+    """
+
+    def __init__(self, graph: object | None = None, vocab: int = 16) -> None:
+        nn.Module.__init__(self)
+        self.capacity = 8
+        self._graph = graph
+        self._capture_failed = graph is None
+        self._ready = True
+        self._host_pos = 0
+        self._token = torch.zeros(1, 1, dtype=torch.int64)
+        self._pos = torch.zeros(1, dtype=torch.int64)
+        self._cross = torch.zeros(2, 1, 1, 3, 4)
+        self._cache = torch.full((2, 1, 1, 8, 4), 9.0)
+        self._logits = torch.zeros(1, 1, vocab, dtype=torch.float16)
+        self.seen: list[tuple[int, int]] = []
+
+    def _step_body(self) -> None:
+        token, pos = int(self._token.item()), int(self._pos.item())
+        self.seen.append((token, pos))
+        self._cache[:, :, :, pos, :] = float(token)
+        self._logits.zero_()
+        self._logits[0, 0, token + 1] = 1.0
+        self._token.fill_(token + 1)
+        self._pos.add_(1)
+
+
+class _BodyGraph:
+    """A 'captured graph' whose replay runs the decoder's body."""
+
+    def __init__(self) -> None:
+        self.decoder: _StubPrefillDecoder | None = None
+        self.replays = 0
+
+    def replay(self) -> None:
+        self.replays += 1
+        assert self.decoder is not None
+        _StubPrefillDecoder._step_body(self.decoder)
+
+
+class TestPrefillBySteps:
+    """Priming the cache through the step engine instead of a prefill engine."""
+
+    @pytest.mark.parametrize("captured", [True, False])
+    def test_feeds_each_prompt_token_at_its_position(self, captured: bool) -> None:
+        graph = _BodyGraph() if captured else None
+        decoder = _StubPrefillDecoder(graph=graph)
+        if graph is not None:
+            graph.decoder = decoder
+        decoder._pos.fill_(5)  # stale state from a previous utterance
+        logits = decoder.prefill_by_steps([3, 1, 4], torch.zeros(2, 1, 1, 3, 4))
+        assert decoder.seen == [(3, 0), (1, 1), (4, 2)]
+        if graph is not None:
+            assert graph.replays == 3
+        # Logits of the last prompt token, as float, shaped like prefill's row.
+        assert logits.dtype == torch.float32
+        assert logits.shape == (1, 1, 16)
+        assert int(logits.argmax(dim=-1)[0, -1]) == 5
+        # Ready to step: position and host counter follow the prompt.
+        assert decoder._host_pos == 3
+        assert int(decoder._pos.item()) == 3
+
+    def test_keeps_a_copy_of_the_sot_logits(self) -> None:
+        decoder = _StubPrefillDecoder()
+        decoder.prefill_by_steps([3, 1, 4], torch.zeros(2, 1, 1, 3, 4))
+        # The stub's logits peak at token + 1: the first token (sot) was 3.
+        first = decoder.first_logits
+        assert first is not None
+        assert first.dtype == torch.float32
+        assert first.shape == (1, 1, 16)
+        assert int(first.argmax(dim=-1)[0, -1]) == 4
+        # A copy, not a view the later steps overwrote.
+        assert first.data_ptr() != decoder._logits.data_ptr()
+
+    def test_clears_the_stale_cache_tail(self) -> None:
+        decoder = _StubPrefillDecoder()
+        decoder.prefill_by_steps([2], torch.zeros(2, 1, 1, 3, 4))
+        assert torch.all(decoder._cache[:, :, :, 1:, :] == 0)
+
+    def test_copies_cross_kv_into_the_static_buffer(self) -> None:
+        decoder = _StubPrefillDecoder()
+        cross = torch.ones(2, 1, 1, 3, 4)
+        decoder.prefill_by_steps([2], cross)
+        assert torch.equal(decoder._cross, cross)
+
+    def test_an_empty_prompt_is_an_error(self) -> None:
+        with pytest.raises(ValueError, match="prompt token"):
+            _StubPrefillDecoder().prefill_by_steps([], torch.zeros(2, 1, 1, 3, 4))
+
+
+class TestPrefillEngineLoading:
+    """The graph decoder loads the prefill engine unless told to skip it."""
+
+    @pytest.fixture(autouse=True)
+    def _restore_flag(self):
+        flag = WhisperTRTBuilder.load_prefill_engine
+        yield
+        WhisperTRTBuilder.load_prefill_engine = flag
+
+    def _load(self, monkeypatch: pytest.MonkeyPatch, mode: str) -> tuple[Any, list]:
+        import whisper_trt.model as model_mod
+
+        loaded: list[str] = []
+
+        def fake_load(checkpoint, key, name, device_memory):
+            loaded.append(key)
+            return object()
+
+        monkeypatch.setattr(model_mod, "_load_engine_module", fake_load)
+        monkeypatch.setattr(
+            WhisperTRTBuilder,
+            "_load_text_decoder_state",
+            classmethod(lambda c, ck, d: None),
+        )
+        monkeypatch.setattr(model_mod.TextDecoderTRTKVGraph, "__init__", _capture_init)
+        monkeypatch.setattr(model_mod.TextDecoderTRTKV, "__init__", _capture_init)
+        no_dims: Any = None  # the stubbed __init__ ignores dims
+        decoder = WhisperTRTBuilder._load_text_decoder({"decoder_mode": mode}, no_dims)
+        return decoder, loaded
+
+    def test_flag_defaults_to_loading_it(self) -> None:
+        assert WhisperTRTBuilder.__dict__["load_prefill_engine"] is True
+
+    def test_graph_mode_skips_it_when_told(self, monkeypatch) -> None:
+        WhisperTRTBuilder.load_prefill_engine = False
+        decoder, loaded = self._load(monkeypatch, "kv_graph")
+        assert "prefill_engine" not in loaded
+        assert decoder.engines.prefill is None
+
+    def test_graph_mode_loads_it_when_enabled(self, monkeypatch) -> None:
+        WhisperTRTBuilder.load_prefill_engine = True
+        decoder, loaded = self._load(monkeypatch, "kv_graph")
+        assert "prefill_engine" in loaded
+        assert decoder.engines.prefill is not None
+
+    def test_dynamic_kv_mode_always_loads_it(self, monkeypatch) -> None:
+        WhisperTRTBuilder.load_prefill_engine = False
+        decoder, loaded = self._load(monkeypatch, "kv")
+        assert "prefill_engine" in loaded
+        assert decoder.engines.prefill is not None
+
+
+def _capture_init(self, engines, state, dims) -> None:
+    nn.Module.__init__(self)
+    self.engines = engines
