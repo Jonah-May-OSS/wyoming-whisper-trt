@@ -163,7 +163,7 @@ jobs:
 
       # 4. The acceptance test. tests/test_wyoming_whisper_trt.py starts the
       # real server over TCP and asserts the exact transcript of a known WAV,
-      # across float16/int8 and both decoder modes. It is skipped everywhere
+      # across float16/int8 and the retired "simple" alias. It is skipped everywhere
       # without a GPU, which is to say it had never run anywhere. This is the
       # step that proves transcription works, as opposed to proving a port
       # opened.

@@ -337,10 +337,10 @@ def _parse_args() -> argparse.Namespace:
         default="kv",
         choices=["kv", "simple"],
         help=(
-            "Decoder implementation. 'kv' (default) caches attention K/V "
-            "across decode steps: ~2x lower latency, but builds three engines "
-            "that together cost ~600 MiB more VRAM. 'simple' is the original "
-            "single-engine decoder: lower VRAM, slower decode. See README."
+            "Decoder implementation. 'kv' (default, and the only one) caches "
+            "attention K/V across decode steps. 'simple' is deprecated: it "
+            "now runs 'kv' with --no-prefill-engine, which uses about as "
+            "little VRAM at the same speed. See README."
         ),
     )
     parser.add_argument(
@@ -351,10 +351,8 @@ def _parse_args() -> argparse.Namespace:
             "Disable CUDA-graph replay of the per-token decoder step (on by "
             "default with --decoder-mode kv). The decode loop is host-launch-"
             "bound, so replaying a captured graph roughly halves per-step time "
-            "and tightens the p99 tail; disabling it restores the dynamic step "
-            "engine. Note this selects a different step engine, so toggling it "
-            "builds (and caches) a separate checkpoint. No effect with "
-            "--decoder-mode simple, whose engine changes shape every token."
+            "and tightens the p99 tail; disabling it runs the same engines "
+            "with plain per-step launches (same checkpoint, no rebuild)."
         ),
     )
     parser.add_argument(
@@ -368,8 +366,7 @@ def _parse_args() -> argparse.Namespace:
             "large-v3) but adds latency, since the cache is then primed by "
             "replaying one decoder step per prompt token (+1.5 ms on "
             "base.en, +5 ms on small.en). Transcripts are unchanged. No "
-            "rebuild either way; ignored with --no-cuda-graphs or "
-            "--decoder-mode simple, which always load it."
+            "rebuild either way."
         ),
     )
     parser.add_argument(
@@ -518,14 +515,25 @@ async def main() -> None:
 
     # Select the decoder implementation (must precede get_model_filename, which
     # keys the cache on the decoder mode).
+    if args.decoder_mode == "simple":
+        # Retired in T5. Its one advantage was VRAM, and "kv" without the
+        # prefill engine matches it (8 MiB more on base.en) and decodes at
+        # least as fast, so honour the intent rather than refuse to start.
+        logger.warning(
+            "--decoder-mode simple is deprecated and now runs 'kv' with "
+            "--no-prefill-engine (about the same VRAM and speed). "
+            "Set DECODER_MODE=kv to silence this."
+        )
+        args.decoder_mode = "kv"
+        args.prefill_engine = False
     WhisperTRTBuilder.decoder_mode = args.decoder_mode
     WhisperTRTBuilder.cuda_graphs = args.cuda_graphs
     WhisperTRTBuilder.load_prefill_engine = args.prefill_engine
     logger.debug(
-        "Decoder mode set to '%s' (cuda_graphs=%s -> engines '%s').",
+        "Decoder mode set to '%s' (engines '%s', cuda_graphs=%s).",
         args.decoder_mode,
-        args.cuda_graphs,
         WhisperTRTBuilder.effective_decoder_mode(),
+        args.cuda_graphs,
     )
 
     # Set download directory to first data directory if not specified

@@ -1,7 +1,7 @@
 """The control flow around the CUDA-graph decode step.
 
-No GPU: what is covered here is which engines a setting selects, that the two
-step engines cannot be loaded into each other's decoder, and that step()
+No GPU: what is covered here is which engines a setting selects, that
+--no-cuda-graphs runs the same engines without capture, and that step()
 behaves the same whether or not capture succeeded. The arithmetic itself is
 the engines' and is covered by the end-to-end test on the GPU runner.
 """
@@ -24,17 +24,18 @@ def _restore_builder_settings():
 
 
 class TestEffectiveDecoderMode:
-    """Which step engine a user-facing setting resolves to."""
+    """Which engines a user-facing setting resolves to."""
 
     @pytest.mark.parametrize(
         ("decoder_mode", "cuda_graphs", "expected"),
         [
+            # cuda_graphs is a load-time switch: "kv" runs the same engines
+            # either way, so the checkpoint is shared.
             ("kv", True, "kv_graph"),
-            ("kv", False, "kv"),
-            # cuda_graphs only picks between kv step engines; the single-engine
-            # decoder has no per-token step to capture.
-            ("simple", True, "simple"),
-            ("simple", False, "simple"),
+            ("kv", False, "kv_graph"),
+            # "simple" is a retired alias of "kv".
+            ("simple", True, "kv_graph"),
+            ("simple", False, "kv_graph"),
         ],
     )
     def test_resolves(
@@ -45,17 +46,13 @@ class TestEffectiveDecoderMode:
         assert WhisperTRTBuilder.effective_decoder_mode() == expected
 
 
-def test_the_two_step_engines_get_different_checkpoints() -> None:
-    """Otherwise a graph engine loads into the dynamic decoder, or the reverse.
-
-    The engines differ in shape -- one is fixed-capacity -- so the failure
-    would not be a clean error, and both builds are keyed on the same model
-    name and compute type. The filename is what keeps them apart.
-    """
+def test_every_mode_shares_the_graph_checkpoint() -> None:
+    """ "kv" and the retired "simple" are aliases for the kv_graph engines."""
     kv = get_model_filename("base.en", "float16", decoder_mode="kv")
     graph = get_model_filename("base.en", "float16", decoder_mode="kv_graph")
     simple = get_model_filename("base.en", "float16", decoder_mode="simple")
-    assert len({kv, graph, simple}) == 3
+    assert kv == graph == simple
+    assert "_kvgraph4_" in kv
 
 
 class _StubGraphDecoder(TextDecoderTRTKVGraph):
@@ -121,6 +118,37 @@ class TestStep:
         decoder._ready = False
         with pytest.raises(RuntimeError, match="begin"):
             decoder.step()
+
+
+class TestUseGraph:
+    """--no-cuda-graphs runs the same decoder without ever attempting capture."""
+
+    @staticmethod
+    def _decoder(use_graph: bool, monkeypatch) -> tuple[TextDecoderTRTKVGraph, list]:
+        from whisper.model import ModelDimensions
+
+        dims = ModelDimensions(
+            n_mels=80, n_audio_ctx=4, n_audio_state=8, n_audio_head=2,
+            n_audio_layer=1, n_vocab=16, n_text_ctx=4, n_text_state=8,
+            n_text_head=2, n_text_layer=1,
+        )  # fmt: skip
+        engines = DecoderEngines(cross_kv=None, prefill=None, step=None)
+        decoder = TextDecoderTRTKVGraph(engines, dims, use_graph=use_graph)
+        captures: list[bool] = []
+        monkeypatch.setattr(decoder, "_allocate", lambda device: None)
+        monkeypatch.setattr(decoder, "_capture", lambda: captures.append(True))
+        return decoder, captures
+
+    def test_off_never_captures(self, monkeypatch) -> None:
+        decoder, captures = self._decoder(False, monkeypatch)
+        decoder._ensure_graph(torch.device("cpu"))
+        assert captures == []
+        assert decoder._graph is None
+
+    def test_on_captures(self, monkeypatch) -> None:
+        decoder, captures = self._decoder(True, monkeypatch)
+        decoder._ensure_graph(torch.device("cpu"))
+        assert captures == [True]
 
 
 class TestCapacity:
@@ -405,13 +433,7 @@ class TestPrefillEngineLoading:
             return object()
 
         monkeypatch.setattr(model_mod, "_load_engine_module", fake_load)
-        monkeypatch.setattr(
-            WhisperTRTBuilder,
-            "_load_text_decoder_state",
-            classmethod(lambda c, ck, d: None),
-        )
         monkeypatch.setattr(model_mod.TextDecoderTRTKVGraph, "__init__", _capture_init)
-        monkeypatch.setattr(model_mod.TextDecoderTRTKV, "__init__", _capture_init)
         decoder = WhisperTRTBuilder._load_text_decoder({"decoder_mode": mode}, None)
         return decoder, loaded
 
@@ -430,13 +452,20 @@ class TestPrefillEngineLoading:
         assert "prefill_engine" in loaded
         assert decoder.engines.prefill is not None
 
-    def test_dynamic_kv_mode_always_loads_it(self, monkeypatch) -> None:
-        WhisperTRTBuilder.load_prefill_engine = False
-        decoder, loaded = self._load(monkeypatch, "kv")
-        assert "prefill_engine" in loaded
-        assert decoder.engines.prefill is not None
+    def test_an_old_dynamic_kv_checkpoint_is_refused(self, monkeypatch) -> None:
+        """Its step engine has a dynamic cache no runtime decoder reads now."""
+        with pytest.raises(RuntimeError, match="no longer supported"):
+            self._load(monkeypatch, "kv")
+
+    @pytest.mark.parametrize("graphs", [True, False])
+    def test_cuda_graphs_reaches_the_decoder(self, monkeypatch, graphs) -> None:
+        WhisperTRTBuilder.cuda_graphs = graphs
+        decoder, loaded = self._load(monkeypatch, "kv_graph")
+        assert decoder.use_graph is graphs
+        assert "decoder_step_graph_engine" in loaded
 
 
-def _capture_init(self, engines, *args) -> None:
+def _capture_init(self, engines, *args, use_graph: bool = True) -> None:
     nn.Module.__init__(self)
     self.engines = engines
+    self.use_graph = use_graph

@@ -16,19 +16,9 @@ from typing import Any, NamedTuple, cast
 
 import torch
 from torch import nn
-from whisper.model import LayerNorm, ModelDimensions, Tensor
+from whisper.model import ModelDimensions, Tensor
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass
-class TextDecoderState:
-    """Non-engine state the runtime decoder needs alongside its TRT engines."""
-
-    token_embedding: nn.Embedding
-    positional_embedding: torch.Tensor
-    ln: LayerNorm
-    mask: torch.Tensor
 
 
 @dataclass
@@ -146,77 +136,12 @@ class CrossKVProjector(nn.Module):
         return "Cross-attention K/V projector"
 
 
-class CachedDecoderStep(nn.Module):
-    """Single decode step with self-attention KV cache + precomputed cross K/V.
-
-    Self-attention recomputes only the new token's key/value and concatenates
-    them onto the running cache, so per-step work is O(prefix) instead of the
-    O(prefix^2) of re-running the whole sequence each token. The causal mask
-    is unnecessary: the lone query legitimately attends to every cached
-    (past) key. K/V pairs travel stacked on a leading axis to keep the engine
-    I/O to two cache tensors in and one out.
-    """
-
-    def __init__(self, blocks: Any, n_head: int) -> None:
-        super().__init__()
-        self.blocks = blocks
-        self.n_head = n_head
-
-    def _block_step(
-        self, block: Any, x: Tensor, self_kv_i: Tensor, cross_kv_i: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        """Run one residual block, returning hidden state and grown self K/V.
-
-        ``self_kv_i``/``cross_kv_i`` are this layer's ``[2, 1, seq, n_state]``
-        K/V slices (index 0 = key, 1 = value).
-        """
-        attended = block.attn_ln(x)
-        k = torch.cat([self_kv_i[0], block.attn.key(attended)], dim=1)
-        v = torch.cat([self_kv_i[1], block.attn.value(attended)], dim=1)
-        q = block.attn.query(attended)
-        x = x + block.attn.out(_attention(q, k, v, self.n_head))
-
-        qc = block.cross_attn.query(block.cross_attn_ln(x))
-        x = x + block.cross_attn.out(
-            _attention(qc, cross_kv_i[0], cross_kv_i[1], self.n_head)
-        )
-
-        x = x + block.mlp(block.mlp_ln(x))
-        return x, k, v
-
-    @torch.no_grad()
-    def forward(
-        self, x: Tensor, self_kv: Tensor, cross_kv: Tensor
-    ) -> tuple[Tensor, Tensor]:
-        """Advance one token.
-
-        Args:
-            x: New token hidden state, ``[1, 1, n_state]``.
-            self_kv: Cached self-attention K/V, ``[2, n_layers, 1, past, n_state]``.
-            cross_kv: Precomputed cross K/V, ``[2, n_layers, 1, n_audio_ctx, n_state]``.
-
-        Returns:
-            The final hidden state ``[1, 1, n_state]`` and the grown
-            self-attention cache ``[2, n_layers, 1, past + 1, n_state]``.
-        """
-        new_k: list[Tensor] = []
-        new_v: list[Tensor] = []
-        for i, block in enumerate(cast(list[Any], self.blocks)):
-            x, k, v = self._block_step(block, x, self_kv[:, i], cross_kv[:, i])
-            new_k.append(k)
-            new_v.append(v)
-        return x, torch.stack([torch.stack(new_k, 0), torch.stack(new_v, 0)], 0)
-
-    def summary(self) -> str:
-        """Return a short human-readable component summary."""
-        return "Cached single-token decoder step"
-
-
 class GraphCachedDecoderStep(nn.Module):
     """Single decode step over a FIXED-CAPACITY self-attention cache.
 
-    Same arithmetic as :class:`CachedDecoderStep`, restructured so that every
-    tensor entering and leaving the engine has a shape that never changes:
+    A standard cached step (new token's K/V concatenated onto the running
+    cache), restructured so that every tensor entering and leaving the engine
+    has a shape that never changes:
 
     * the cache arrives at its full capacity ``C`` (not ``past``), with the
       unwritten tail masked out rather than absent, and
@@ -521,71 +446,12 @@ def _run_prefill(module: Any, prompt_ids: list[int], cross_kv: Tensor) -> Prefil
     )
 
 
-class TextDecoderTRTKV(nn.Module):
-    """KV-cached Whisper text decoder backed by three TensorRT engines."""
-
-    def __init__(
-        self,
-        engines: DecoderEngines,
-        state: TextDecoderState,
-        dims: ModelDimensions,
-    ) -> None:
-        super().__init__()
-        self.engines = engines
-        self.token_embedding = state.token_embedding
-        self.positional_embedding = state.positional_embedding
-        self.ln = state.ln
-        self.n_layers = dims.n_text_layer
-        self.n_state = dims.n_text_state
-
-    @torch.no_grad()
-    def compute_cross_kv(self, xa: Tensor) -> Tensor:
-        """Project encoder features into cached cross K/V (once per utterance)."""
-        return self.engines.cross_kv(xa)
-
-    @torch.no_grad()
-    def prefill(self, prompt_ids: list[int], cross_kv: Tensor) -> PrefillResult:
-        """Prime the KV cache from the prompt in a single masked pass.
-
-        The cache length equals ``len(prompt_ids)``.
-        """
-        return _run_prefill(self.engines.prefill, prompt_ids, cross_kv)
-
-    @torch.no_grad()
-    def step(
-        self,
-        token_id: int,
-        position: int,
-        self_kv: Tensor,
-        cross_kv: Tensor,
-    ) -> tuple[Tensor, Tensor]:
-        """Decode one token, returning final-position logits and the grown cache."""
-        device = cross_kv.device
-        token = torch.tensor([[token_id]], dtype=torch.long, device=device)
-        pos = self.positional_embedding[position : position + 1].to(device)
-        hidden_in = self.token_embedding(token).to(device) + pos
-        hidden, new_self_kv = self.engines.step(hidden_in, self_kv, cross_kv)
-        hidden = self.ln(hidden)[:, -1:, :]
-        weight = self.token_embedding.weight.to(device)
-        logits = (hidden.to(weight.dtype) @ torch.transpose(weight, 0, 1)).float()
-        return logits, new_self_kv
-
-    def forward(self, *args: Any, **kwargs: Any) -> Any:
-        """Unused. Drive the decoder via compute_cross_kv() and step()."""
-        raise NotImplementedError(
-            "TextDecoderTRTKV has no forward(); use compute_cross_kv()/step()."
-        )
-
-    def summary(self) -> str:
-        """Return a short human-readable component summary."""
-        return "TensorRT KV-cached text decoder wrapper"
-
-
 class TextDecoderTRTKVGraph(nn.Module):
     """KV-cached decoder whose per-token step runs from a captured CUDA graph.
 
-    Shares the cross-K/V and prefill engines with :class:`TextDecoderTRTKV`;
-    only the per-token step differs. Both its engines take token ids and return
+    This is the only cached decoder: ``use_graph=False`` (``--no-cuda-graphs``)
+    runs the same engines with plain per-step enqueues instead of a replayed
+    graph. Both its engines take token ids and return
     token ids and logits, so it keeps no torch copy of the embedding, positional
     table or final LayerNorm. Every buffer the step touches is allocated
     once and never moves, so the whole chain -- token embedding, positional
@@ -620,6 +486,7 @@ class TextDecoderTRTKVGraph(nn.Module):
         engines: DecoderEngines,
         dims: ModelDimensions,
         capacity: int | None = None,
+        use_graph: bool = True,
     ) -> None:
         super().__init__()
         self.engines = engines
@@ -631,7 +498,9 @@ class TextDecoderTRTKVGraph(nn.Module):
         # what the dynamic decoder could reach, so behaviour is unchanged.
         self.capacity = int(capacity or dims.n_text_ctx)
         self._graph: Any = None
-        self._capture_failed = False
+        # With graphs off, capture is never attempted: every step enqueues the
+        # engine directly, the same path a failed capture falls back to.
+        self._capture_failed = not use_graph
         self._ready = False
         self._host_pos = 0
         # Whether the cross-K/V engine can write into ``_cross`` directly;
@@ -966,62 +835,5 @@ class TextDecoderTRTKVGraph(nn.Module):
 
     def summary(self) -> str:
         """Return a short human-readable component summary."""
-        return "TensorRT KV-cached text decoder wrapper (CUDA graph replay)"
-
-
-class TextDecoderEngine(nn.Module):
-    """Torch module form of the Whisper decoder blocks for TRT conversion.
-
-    Backs the single-engine "simple" decoder. Unlike the KV path, this runs
-    every decoder block over the whole token prefix on each step, so it can
-    be captured as one engine taking ``(x, xa, mask)``.
-    """
-
-    def __init__(self, blocks: Any) -> None:
-        super().__init__()
-        self.blocks = blocks
-
-    @torch.no_grad()
-    def forward(self, x: Tensor, xa: Tensor, mask: Tensor) -> Tensor:
-        """Run decoder blocks for token features before output projection."""
-        for block in cast(list[Any], self.blocks):
-            x = block(x, xa, mask)
-        return x
-
-    def summary(self) -> str:
-        """Return a short human-readable component summary."""
-        return "Text decoder conversion module"
-
-
-class TextDecoderTRT(nn.Module):
-    """Single-engine Whisper text decoder: full recompute, no KV cache.
-
-    The low-VRAM alternative to ``TextDecoderTRTKV`` — one TensorRT engine
-    context instead of three, trading ~600 MiB of resident VRAM for slower
-    decode (self-attention re-runs the whole prefix every step, O(prefix^2)).
-    Only the final-position output projection is sliced, since greedy
-    decoding consumes just the last token.
-    """
-
-    def __init__(self, engine: Any, state: TextDecoderState) -> None:
-        super().__init__()
-        self.engine = engine
-        self.token_embedding = state.token_embedding
-        self.positional_embedding = state.positional_embedding
-        self.ln = state.ln
-        self.register_buffer("mask", state.mask, persistent=False)
-
-    @torch.no_grad()
-    def forward(self, x: Tensor, xa: Tensor) -> Tensor:
-        """Decode token ids into next-token logits (final position only)."""
-        token_emb = self.token_embedding(x).to(xa.device)
-        pos_emb = self.positional_embedding[: x.shape[-1]].to(xa.device)
-        hidden = token_emb + pos_emb
-        hidden = self.engine(hidden, xa, cast(Tensor, self.mask).to(xa.device))
-        hidden = self.ln(hidden)[:, -1:, :]
-        weight = self.token_embedding.weight.to(hidden.device)
-        return (hidden.to(weight.dtype) @ torch.transpose(weight, 0, 1)).float()
-
-    def summary(self) -> str:
-        """Return a short human-readable component summary."""
-        return "TensorRT text decoder wrapper"
+        launch = "CUDA graph replay" if self._graph is not None else "per-step enqueue"
+        return f"TensorRT KV-cached text decoder wrapper ({launch})"

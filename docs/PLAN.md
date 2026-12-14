@@ -140,9 +140,19 @@ Transcripts are unchanged and step latency is no worse. Check:
   > ms (noise). kv/simple unchanged (still carry the extra state, see T5); one kv clip
   > first read "Liam" vs "Leo", traced to TensorRT tactic nondeterminism (rebuilds of both
   > REF and T4 matched REF exactly). pytest: same results as REF.
-- [ ] **T5 — Decide simple/kv (non-graph) modes**
+- [x] **T5 — Decide simple/kv (non-graph) modes**
   Changes: either port them to the new engines or retire them (they exist as
   fallbacks) · Check: chosen modes pass parity · Depends on: T4
+  > **Summary:** Both retired; `TextDecoderTRTKVGraph` is the only decoder. `--no-cuda-graphs`
+  > now runs the same `kvgraph4` engines with plain per-step launches (`use_graph=False`),
+  > so it shares the checkpoint and never rebuilds. Measured base.en on glados-02 (device
+  > delta / p50, one short command): graph 492 MiB / 16.3 ms; graph no-prefill 372 / 20.1;
+  > no-graphs 492 / 17.0; old kv 532 / ~; simple 364 / 20.5. Simple saved only 8 MiB (2%)
+  > over `--no-prefill-engine`, under the 100 MiB bar, so `DECODER_MODE=simple` now warns
+  > and runs kv with prefill off; `kv`/`simple` alias to `kv_graph`. Texts and no-speech
+  > identical across all modes. −550 lines (old decoders, builders, scripts' simple paths).
+  > Fixed the build-OOM hint, which wrongly suggested `--no-prefill-engine` (prefill is
+  > always built). pytest: 172 passed (version tests need the full tree; pass on REF).
 
 ### Close recap
 

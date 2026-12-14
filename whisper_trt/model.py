@@ -53,17 +53,11 @@ import torch2trt
 
 from .__version__ import __version__
 from ._decoder import (
-    CachedDecoderStep,
     CrossKVProjector,
     DecoderEngines,
     DecodeRequest,
     FusedGraphDecoderStep,
     FusedPrefillDecoder,
-    PrefillResult,
-    TextDecoderEngine,
-    TextDecoderState,
-    TextDecoderTRT,
-    TextDecoderTRTKV,
     TextDecoderTRTKVGraph,
 )
 from .cache import get_cache_dir, make_cache_dir
@@ -303,8 +297,8 @@ def _torch2trt_convert(
             "  * Plenty of VRAM free? The workspace is the limit -- RAISE "
             "--max-workspace-mb (small.en's prefill engine, for one, needs "
             "more than the auto-selected budget and builds at 4096).\n"
-            "  * Little VRAM free? The build itself is starved -- free the GPU, "
-            "pick a smaller model, or use --decoder-mode simple.\n"
+            "  * Little VRAM free? The build itself is starved -- free the GPU "
+            "or pick a smaller model.\n"
             "Note the auto-selected budget is re-clamped against free VRAM "
             "before every engine, so a busy GPU silently shrinks it; an "
             "explicit --max-workspace-mb is honoured as given."
@@ -510,7 +504,7 @@ class WhisperTRT(nn.Module):
         self,
         dims: ModelDimensions,
         encoder: AudioEncoderTRT,
-        decoder: TextDecoderTRTKV | TextDecoderTRTKVGraph | TextDecoderTRT,
+        decoder: TextDecoderTRTKVGraph,
         config: WhisperTRTConfig | None = None,
     ) -> None:
         super().__init__()
@@ -525,10 +519,6 @@ class WhisperTRT(nn.Module):
     def embed_audio(self, mel: Tensor) -> Tensor:
         """Embed mel spectrogram features with the TRT encoder."""
         return self.encoder(mel)
-
-    def logits(self, tokens: torch.Tensor, audio_features: Tensor) -> Tensor:
-        """Return final-position logits for the simple (single-engine) decoder."""
-        return cast(TextDecoderTRT, self.decoder)(tokens, audio_features)
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         """Unused. Use transcribe() (or embed_audio()) instead."""
@@ -624,29 +614,13 @@ class WhisperTRT(nn.Module):
 
         return out_tokens, cur_len, cur_len
 
-    def _prime_cache(self, request: DecodeRequest) -> tuple[PrefillResult, Tensor]:
-        """Prefill the KV cache from the prompt and precompute cross K/V.
-
-        Returns the prefill result (first token, its logits, the logits at
-        ``<|startoftranscript|>`` and the primed self-attention cache) and the
-        (static) cross-attention cache.
-        """
-        decoder = cast(TextDecoderTRTKV, self.decoder)
-        cross_kv = decoder.compute_cross_kv(request.audio_features)
-        prompt_ids = request.out_tokens[0, : request.prompt_len].tolist()
-        return decoder.prefill(prompt_ids, cross_kv), cross_kv
-
     def _decode_sequence(
         self,
         tokenizer: Tokenizer,
         request: DecodeRequest,
     ) -> tuple[str, list[str], float]:
-        """Dispatch decoding to the cached or single-engine implementation."""
-        if isinstance(self.decoder, TextDecoderTRTKVGraph):
-            return self._decode_sequence_kv_graph(tokenizer, request)
-        if isinstance(self.decoder, TextDecoderTRTKV):
-            return self._decode_sequence_kv(tokenizer, request)
-        return self._decode_sequence_simple(tokenizer, request)
+        """Decode one request with the KV-cached decoder."""
+        return self._decode_sequence_kv_graph(tokenizer, request)
 
     def _decode_sequence_kv_graph(
         self,
@@ -655,11 +629,11 @@ class WhisperTRT(nn.Module):
     ) -> tuple[str, list[str], float]:
         """Autoregressively decode by replaying a captured CUDA graph.
 
-        Identical token-for-token to ``_decode_sequence_kv``: the prompt is
-        prefilled by the same engine, and generation still stops on the first
-        ``eot``. The difference is that each step is one graph replay against
-        fixed buffers instead of a fresh enqueue, and the predicted token is
-        fed back on the device rather than through the host.
+        The prompt is prefilled by one engine call and generation stops on
+        the first ``eot``. Each step is one graph replay against fixed buffers
+        (or, with CUDA graphs off, one plain enqueue against the same
+        buffers), and the predicted token is fed back on the device rather
+        than through the host.
         """
         chunks: list[str] = []
         decode_start = time.perf_counter()
@@ -712,107 +686,6 @@ class WhisperTRT(nn.Module):
             if request.cur_len + 1 < request.max_len and decoder.can_step():
                 decoder.issue()
             next_token_id = decoder.collect()
-
-        end_index = request.cur_len
-        if last_token_id == tokenizer.eot:
-            end_index = request.cur_len - 1
-
-        final_text = self._decode_tokens(
-            tokenizer, request.out_tokens[:, request.prompt_len : end_index]
-        )
-        return final_text, chunks, time.perf_counter() - decode_start
-
-    def _decode_sequence_simple(
-        self,
-        tokenizer: Tokenizer,
-        request: DecodeRequest,
-    ) -> tuple[str, list[str], float]:
-        """Autoregressively decode by recomputing the whole prefix each step.
-
-        The single-engine decoder has no KV cache, so every step re-runs the
-        full token prefix through one engine. Slower (O(prefix^2)) but uses
-        one engine context instead of three.
-        """
-        chunks: list[str] = []
-        decode_start = time.perf_counter()
-
-        if self._no_speech_enabled(tokenizer, request.no_speech_threshold):
-            # The engine returns the final position only; a one-token prefix
-            # (just sot) puts the sot position last.
-            sot_logits = self.logits(request.out_tokens[:, :1], request.audio_features)
-            if self._is_no_speech(tokenizer, sot_logits, request.no_speech_threshold):
-                return "", [], time.perf_counter() - decode_start
-
-        last_token_id = -1
-        for _ in range(request.cur_len, request.max_len):
-            token_logits = self.logits(
-                request.out_tokens[:, : request.cur_len],
-                request.audio_features,
-            )
-            # One GPU->CPU sync per token; reuse the int for the buffer write
-            # and the stop check rather than reading the tensor back twice.
-            last_token_id = int(token_logits.argmax(dim=-1)[0, -1].item())
-            request.out_tokens[0, request.cur_len] = last_token_id
-            request.cur_len += 1
-
-            if request.stream:
-                interim = request.out_tokens[:, request.prompt_len : request.cur_len]
-                chunks.append(self._decode_tokens(tokenizer, interim))
-
-            if last_token_id == tokenizer.eot:
-                break
-
-        end_index = request.cur_len
-        if last_token_id == tokenizer.eot:
-            end_index = request.cur_len - 1
-
-        final_text = self._decode_tokens(
-            tokenizer, request.out_tokens[:, request.prompt_len : end_index]
-        )
-        return final_text, chunks, time.perf_counter() - decode_start
-
-    def _decode_sequence_kv(
-        self,
-        tokenizer: Tokenizer,
-        request: DecodeRequest,
-    ) -> tuple[str, list[str], float]:
-        """Autoregressively decode with a self-attention KV cache.
-
-        The prompt is replayed one token at a time to prime the cache, after
-        which each generated token is fed back as a single-token step. The
-        decoder reuses the precomputed cross-attention K/V throughout, so no
-        prefix or encoder projection is recomputed per token.
-        """
-        chunks: list[str] = []
-        decode_start = time.perf_counter()
-        decoder = cast(TextDecoderTRTKV, self.decoder)
-        primed, cross_kv = self._prime_cache(request)
-        if self._is_no_speech(
-            tokenizer, primed.sot_logits, request.no_speech_threshold
-        ):
-            return "", [], time.perf_counter() - decode_start
-        self_kv = primed.self_kv
-        next_token_id = primed.next_token
-
-        last_token_id = -1
-        while request.cur_len < request.max_len:
-            last_token_id = next_token_id
-            request.out_tokens[0, request.cur_len] = last_token_id
-            request.cur_len += 1
-
-            if request.stream:
-                interim = request.out_tokens[:, request.prompt_len : request.cur_len]
-                chunks.append(self._decode_tokens(tokenizer, interim))
-
-            if last_token_id == tokenizer.eot or request.cur_len >= request.max_len:
-                break
-
-            # Feed the just-generated token (at index cur_len - 1) to predict
-            # the next one.
-            logits, self_kv = decoder.step(
-                last_token_id, request.cur_len - 1, self_kv, cross_kv
-            )
-            next_token_id = int(logits.argmax(dim=-1)[0, -1].item())
 
         end_index = request.cur_len
         if last_token_id == tokenizer.eot:
@@ -1111,19 +984,19 @@ class WhisperTRTBuilder:
     model: str
     fp16_mode: bool = False
     quant_mode: str = "float32"  # Options: "float32", "float16", "int8"
-    decoder_mode: str = "kv"  # Options: "kv" (3 engines, fast), "simple" (1, lean)
+    # "kv" is the only decoder. "simple" (the single full-recompute engine) was
+    # retired in T5 and is accepted as an alias of "kv": measured on base.en,
+    # it saved 8 MiB over "kv" without the prefill engine and was ~30 % slower.
+    decoder_mode: str = "kv"
     # Replay the per-token decoder step from a captured CUDA graph. On by
     # default because the decode loop is host-launch-bound at every model size
     # -- issuing the step costs about as much wall time as running it (measured
     # 2.951 ms of a 2.960 ms step on small.en) -- and graph replay reissues the
     # same launches for a few microseconds.
     #
-    # This selects a *different step engine*: fixed-capacity cache instead of a
-    # dynamic one (see build_decoder_step_graph_engine), which is why it feeds
-    # into the engine-schema tag rather than being a pure runtime switch. Turn
-    # it off with --no-cuda-graphs to get the dynamic step engine back.
-    # Ignored by decoder_mode "simple", whose engine re-runs the whole prefix
-    # and therefore changes shape every token.
+    # A pure load-time switch: the fixed-capacity engines are the same either
+    # way, and with it off (--no-cuda-graphs) each step is enqueued directly
+    # instead of replayed.
     cuda_graphs: bool = True
     # Whether the CUDA-graph decoder loads the prompt-prefill engine. On by
     # default. That engine holds a second copy of every decoder weight
@@ -1134,7 +1007,7 @@ class WhisperTRTBuilder:
     # small.en per request on an RTX 4070 Ti). Turn it off
     # (--no-prefill-engine) only when VRAM matters more than latency. The
     # engine is still built and kept in the checkpoint, so this is a pure
-    # load-time switch. The non-graph "kv" decoder always loads it.
+    # load-time switch.
     load_prefill_engine: bool = True
     # Per-engine TensorRT *build-time* scratch budget. This is a ceiling on the
     # workspace a layer may use during tactic search, not a runtime allocation
@@ -1154,17 +1027,15 @@ class WhisperTRTBuilder:
 
     @classmethod
     def effective_decoder_mode(cls) -> str:
-        """Resolve the user-facing settings to the mode that names the engines.
+        """Resolve the user-facing mode to the mode that names the engines.
 
-        ``decoder_mode`` is what the user asks for ("kv" or "simple");
-        ``cuda_graphs`` then picks which *step engine* a "kv" build uses. The
-        result is what keys the engine-schema tag and therefore the cache
-        filename, so the graph and non-graph step engines can never be loaded
-        into each other's runtime decoder.
+        ``decoder_mode`` is what the user asks for ("kv", or the retired
+        alias "simple"). Both run the fixed-capacity "kv_graph" engines, with
+        or without CUDA graphs, so ``cuda_graphs`` no longer affects the
+        result.
+        The result keys the engine-schema tag and therefore the cache filename.
         """
-        if cls.decoder_mode == "kv" and cls.cuda_graphs:
-            return "kv_graph"
-        return cls.decoder_mode
+        return _canonical_decoder_mode(cls.decoder_mode)
 
     @classmethod
     def _effective_workspace(cls) -> int:
@@ -1311,64 +1182,10 @@ class WhisperTRTBuilder:
 
     @classmethod
     @torch.no_grad()
-    def build_decoder_step_engine(cls) -> Any:
-        """Build the single-token KV-cached decoder-step engine.
-
-        The self-attention cache length (axis 3 of ``self_kv``) is dynamic. It
-        starts at the prompt length (>= 1; the prefill engine seeds it, so the
-        step engine never sees an empty cache — TensorRT cannot bind a
-        zero-length input) and grows to ``n_text_ctx``.
-        """
-        dims = cls._load_model_once()
-        model_inst = load_model(cls.model).cuda().eval()
-        module = CachedDecoderStep(model_inst.decoder.blocks, dims.n_text_head)
-
-        n_layers = dims.n_text_layer
-        n_state = dims.n_text_state
-        n_audio_ctx = dims.n_audio_ctx
-        n_text_ctx = dims.n_text_ctx
-        opt_past = max(1, n_text_ctx // 16)
-
-        x = torch.randn(1, 1, n_state).cuda()
-        self_kv = torch.randn(2, n_layers, 1, opt_past, n_state).cuda()
-        cross_kv = torch.randn(2, n_layers, 1, n_audio_ctx, n_state).cuda()
-
-        _reclaim_memory()
-        with disable_sdpa():
-            return _torch2trt_convert(
-                module,
-                [x, self_kv, cross_kv],
-                use_onnx=True,
-                int8_mode=False,
-                min_shapes=[
-                    (1, 1, n_state),
-                    (2, n_layers, 1, 1, n_state),
-                    (2, n_layers, 1, n_audio_ctx, n_state),
-                ],
-                opt_shapes=[
-                    (1, 1, n_state),
-                    (2, n_layers, 1, opt_past, n_state),
-                    (2, n_layers, 1, n_audio_ctx, n_state),
-                ],
-                max_shapes=[
-                    (1, 1, n_state),
-                    (2, n_layers, 1, n_text_ctx, n_state),
-                    (2, n_layers, 1, n_audio_ctx, n_state),
-                ],
-                input_names=["x", "self_kv", "cross_kv"],
-                output_names=["hidden", "new_self_kv"],
-                max_workspace_size=cls._effective_workspace(),
-                fp16_mode=cls._decoder_fp16(),
-                log_level=_trt_log_level(cls.verbose),
-            )
-
-    @classmethod
-    @torch.no_grad()
     def build_decoder_step_graph_engine(cls) -> Any:
         """Build the fixed-capacity, CUDA-graph-friendly decoder-step engine.
 
-        Unlike ``build_decoder_step_engine`` this declares no dynamic axis at
-        all: the self-attention cache always arrives at its full capacity
+        It declares no dynamic axis at all: the self-attention cache always arrives at its full capacity
         (``n_text_ctx``) with the unwritten tail masked off, and only the new
         token's K/V comes back. Constant shapes are what make the step
         capturable -- a CUDA graph records shapes and addresses, so a cache
@@ -1408,56 +1225,6 @@ class WhisperTRTBuilder:
                 int8_mode=False,
                 input_names=["token", "pos", "self_kv", "cross_kv"],
                 output_names=["next_token", "new_self_kv", "logits"],
-                max_workspace_size=cls._effective_workspace(),
-                fp16_mode=cls._decoder_fp16(),
-                log_level=_trt_log_level(cls.verbose),
-            )
-
-    @classmethod
-    @torch.no_grad()
-    def build_text_decoder_engine(cls) -> Any:
-        """Build the single-engine ("simple") text decoder.
-
-        One engine for the whole decoder forward; the prefix is recomputed
-        each step (no KV cache). This is the low-VRAM alternative selected by
-        ``decoder_mode == "simple"`` — one engine context instead of the
-        three the cached decoder needs.
-        """
-        dims = cls._load_model_once()
-        model_inst = load_model(cls.model).cuda().eval()
-        decoder_blocks_module = TextDecoderEngine(model_inst.decoder.blocks)
-        x = torch.randn(1, 1, dims.n_text_state).cuda()
-        xa = torch.randn(1, dims.n_audio_ctx, dims.n_audio_state).cuda()
-        mask = torch.randn(dims.n_text_ctx, dims.n_text_ctx).cuda()
-        # Whisper's SDPA path computes is_causal as `mask is not None and
-        # n_ctx > 1`; under the ONNX trace n_ctx is symbolic, so that
-        # expression is a Tensor and SDPA rejects it (is_causal must be a
-        # bool). Convert via whisper's manual-attention path instead — it is
-        # mathematically identical and applies the mask explicitly.
-        _reclaim_memory()
-        with disable_sdpa():
-            return _torch2trt_convert(
-                decoder_blocks_module,
-                [x, xa, mask],
-                use_onnx=True,
-                int8_mode=False,
-                min_shapes=[
-                    (1, 1, dims.n_text_state),
-                    (1, 1, dims.n_audio_state),
-                    (dims.n_text_ctx, dims.n_text_ctx),
-                ],
-                opt_shapes=[
-                    (1, 1, dims.n_text_state),
-                    (1, dims.n_audio_ctx, dims.n_audio_state),
-                    (dims.n_text_ctx, dims.n_text_ctx),
-                ],
-                max_shapes=[
-                    (1, dims.n_text_ctx, dims.n_text_state),
-                    (1, dims.n_audio_ctx, dims.n_audio_state),
-                    (dims.n_text_ctx, dims.n_text_ctx),
-                ],
-                input_names=["x", "xa", "mask"],
-                output_names=["output"],
                 max_workspace_size=cls._effective_workspace(),
                 fp16_mode=cls._decoder_fp16(),
                 log_level=_trt_log_level(cls.verbose),
@@ -1543,32 +1310,6 @@ class WhisperTRTBuilder:
 
     @classmethod
     @torch.no_grad()
-    def get_text_decoder_extra_state(cls, model_inst: Any = None) -> dict[str, Any]:
-        """Return non-engine text-decoder state needed at runtime.
-
-        Pass an already-loaded (CPU) model to reuse it; otherwise one is loaded.
-        Only small params/buffers are read out for the checkpoint (re-homed to
-        CUDA at load time), so the model stays on CPU.
-        """
-        if model_inst is None:
-            model_inst = load_model(cls.model)
-        token_embedding = model_inst.decoder.token_embedding.state_dict()
-        if cls._decoder_fp16():
-            # The loader casts this table to FP16 anyway (see
-            # `_load_text_decoder_state`), so storing it FP32 only doubles its
-            # share of every checkpoint: ~50 MB for base, ~100 MB for the
-            # multilingual large vocab. Rounding once here instead of at load
-            # gives bit-identical weights.
-            token_embedding = {k: v.half() for k, v in token_embedding.items()}
-        return {
-            "token_embedding": token_embedding,
-            "positional_embedding": model_inst.decoder.positional_embedding,
-            "ln": model_inst.decoder.ln.state_dict(),
-            "mask": model_inst.decoder.mask,
-        }
-
-    @classmethod
-    @torch.no_grad()
     def get_audio_encoder_extra_state(cls, model_inst: Any = None) -> dict[str, Any]:
         """Return non-engine audio-encoder state needed at runtime.
 
@@ -1581,25 +1322,13 @@ class WhisperTRTBuilder:
     @classmethod
     @torch.no_grad()
     def _build_decoder_engines(cls) -> dict[str, Any]:
-        """Build the decoder engine(s) for the active decoder mode.
-
-        "kv"/"kv_graph" yield the three cached-decode engines (differing only
-        in the step engine); "simple" yields the one full-recompute engine. The
-        runtime decoder is reconstructed from whichever keys are present (the
-        checkpoint records the mode).
-        """
+        """Build the three cached-decode engines ("kv_graph")."""
         mode = cls.effective_decoder_mode()
         if mode not in _ENGINE_SCHEMA:
             raise RuntimeError(
                 f"Unknown decoder_mode '{mode}'. "
                 f"Valid options: {list(_ENGINE_SCHEMA.keys())}"
             )
-        if mode == "simple":
-            engines = {
-                "text_decoder_engine": cls.build_text_decoder_engine().state_dict()
-            }
-            _reclaim_memory()
-            return engines
         # Build sequentially, reclaiming each engine's host-side build buffers
         # (ONNX protobuf, TRT parser/builder) before the next load_model, so a
         # finished engine's memory doesn't overlap the next engine's
@@ -1608,16 +1337,9 @@ class WhisperTRTBuilder:
         _reclaim_memory()
         engines["prefill_engine"] = cls.build_prefill_engine().state_dict()
         _reclaim_memory()
-        if mode == "kv_graph":
-            # Same cross-K/V and prefill engines as "kv"; only the per-token
-            # step differs (fixed capacity, so it can be graph-captured).
-            engines["decoder_step_graph_engine"] = (
-                cls.build_decoder_step_graph_engine().state_dict()
-            )
-        else:
-            engines["decoder_step_engine"] = (
-                cls.build_decoder_step_engine().state_dict()
-            )
+        engines["decoder_step_graph_engine"] = (
+            cls.build_decoder_step_graph_engine().state_dict()
+        )
         _reclaim_memory()
         return engines
 
@@ -1642,13 +1364,6 @@ class WhisperTRTBuilder:
             "decoder_mode": cls.effective_decoder_mode(),
             "audio_encoder_extra_state": cls.get_audio_encoder_extra_state(base),
         }
-        if checkpoint["decoder_mode"] != "kv_graph":
-            # The graph decoder's engines embed tokens and project logits
-            # themselves; only the kv and simple decoders still do that math
-            # in torch and need the tables (~52 MB pickled on base.en).
-            checkpoint["text_decoder_extra_state"] = cls.get_text_decoder_extra_state(
-                base
-            )
         del base
         _reclaim_memory()
         checkpoint.update(cls._build_decoder_engines())
@@ -1688,95 +1403,45 @@ class WhisperTRTBuilder:
         )
 
     @classmethod
-    def _load_text_decoder_state(
-        cls,
-        checkpoint: dict[str, Any],
-        dims: ModelDimensions,
-    ) -> TextDecoderState:
-        """Reconstruct the shared (non-engine) decoder state from a checkpoint."""
-        text_state = checkpoint["text_decoder_extra_state"]
-        # Built directly in the dtype it will be used in, so loading never
-        # holds an FP32 copy of the table; `load_state_dict` casts either kind
-        # of checkpoint (FP32 from older builds, FP16 from newer ones).
-        embedding_dtype = torch.float16 if cls._decoder_fp16() else torch.float32
-        token_embedding = nn.Embedding(
-            dims.n_vocab, dims.n_text_state, dtype=embedding_dtype
-        )
-        token_embedding.load_state_dict(text_state["token_embedding"])
-        if cls._decoder_fp16():
-            # This table is the largest thing torch itself keeps resident: the
-            # multilingual vocab makes it n_vocab x n_text_state, which is
-            # ~265 MiB in FP32 for the large family. It is tied weights — used
-            # both for the input lookup and for the output logits projection —
-            # and the decoder engines it feeds are FP16 either way, so keeping a
-            # FP32 master copy buys nothing but VRAM. The consumers in
-            # ``_decoder`` cast the hidden state to the weight dtype, so this is
-            # dtype-safe in both modes; logits are still returned as FP32.
-            token_embedding = token_embedding.half()
-        positional_embedding = nn.Parameter(text_state["positional_embedding"]).cuda()
-        ln_layer = LayerNorm(dims.n_text_state)
-        ln_layer.load_state_dict(text_state["ln"])
-        mask = text_state["mask"]
-        if not mask.is_cuda:
-            mask = mask.cuda()
-        return TextDecoderState(
-            token_embedding=token_embedding,
-            positional_embedding=positional_embedding,
-            ln=ln_layer,
-            mask=mask,
-        )
-
-    @classmethod
     def _load_text_decoder(
         cls,
         checkpoint: dict[str, Any],
         dims: ModelDimensions,
         device_memory: Any = None,
-    ) -> TextDecoderTRTKV | TextDecoderTRTKVGraph | TextDecoderTRT:
-        """Construct the runtime text decoder matching the checkpoint's mode."""
-        if checkpoint.get("decoder_mode") == "simple":
-            engine = _load_engine_module(
-                checkpoint, "text_decoder_engine", "text_decoder", device_memory
+    ) -> TextDecoderTRTKVGraph:
+        """Construct the runtime text decoder from a "kv_graph" checkpoint."""
+        mode = checkpoint.get("decoder_mode")
+        if mode != "kv_graph":
+            # Older "kv" (dynamic-shape step) and "simple" (full-recompute)
+            # checkpoints carry engines no runtime decoder reads any more.
+            # Their cache filenames (kv5, simple1) are no longer generated, so
+            # this only fires for an explicit path.
+            raise RuntimeError(
+                f"Checkpoint decoder_mode {mode!r} is no longer supported; "
+                "delete the file and let it rebuild."
             )
-            return TextDecoderTRT(
-                engine, cls._load_text_decoder_state(checkpoint, dims)
-            )
-
         cross_kv_engine = _load_engine_module(
             checkpoint, "cross_kv_engine", "cross_kv", device_memory
         )
-        is_graph = checkpoint.get("decoder_mode") == "kv_graph"
         prefill_engine = None
-        if not is_graph or cls.load_prefill_engine:
+        if cls.load_prefill_engine:
             prefill_engine = _load_engine_module(
                 checkpoint, "prefill_engine", "prefill", device_memory
             )
-        if is_graph:
-            graph_step_engine = _load_engine_module(
-                checkpoint,
-                "decoder_step_graph_engine",
-                "decoder_step_graph",
-                device_memory,
-            )
-            return TextDecoderTRTKVGraph(
-                DecoderEngines(
-                    cross_kv=cross_kv_engine,
-                    prefill=prefill_engine,
-                    step=graph_step_engine,
-                ),
-                dims,
-            )
-        step_engine = _load_engine_module(
-            checkpoint, "decoder_step_engine", "decoder_step", device_memory
+        graph_step_engine = _load_engine_module(
+            checkpoint,
+            "decoder_step_graph_engine",
+            "decoder_step_graph",
+            device_memory,
         )
-        return TextDecoderTRTKV(
+        return TextDecoderTRTKVGraph(
             DecoderEngines(
                 cross_kv=cross_kv_engine,
                 prefill=prefill_engine,
-                step=step_engine,
+                step=graph_step_engine,
             ),
-            cls._load_text_decoder_state(checkpoint, dims),
             dims,
+            use_graph=cls.cuda_graphs,
         )
 
     @classmethod
@@ -1932,8 +1597,9 @@ MODEL_BUILDERS = {
 # Per-decoder-mode on-disk engine layout tag. Bump a value when that mode's
 # serialized layout changes so stale checkpoints are rebuilt rather than
 # mis-loaded; the two modes also get distinct tags so their caches never
-# collide. "kv5" = the three-engine KV-cached decoder (cross_kv + prefill +
-# step); "simple1" = the single full-recompute decoder engine; "kvgraph3" =
+# collide. "kv5" was the three-engine KV-cached decoder with a dynamic-shape
+# step and "simple1" the single full-recompute engine (both retired in T5:
+# "kv" and "simple" now run the kvgraph engines); "kvgraph3" =
 # the fixed-capacity CUDA-graph step engine taking a token id and returning the
 # next one (kvgraph1 took and returned hidden states). kv5/kvgraph3 replaced
 # kv4/kvgraph2 when the prefill engine switched from hidden states to token
@@ -1941,7 +1607,17 @@ MODEL_BUILDERS = {
 # graph checkpoint stopped carrying the torch embedding/LN tables
 # (``text_decoder_extra_state``), which its engines never read. Pre-schema
 # engines used no tag, so those files remain on disk untouched.
-_ENGINE_SCHEMA = {"kv": "kv5", "simple": "simple1", "kv_graph": "kvgraph4"}
+_ENGINE_SCHEMA = {"kv_graph": "kvgraph4"}
+
+
+def _canonical_decoder_mode(mode: str) -> str:
+    """Map a user-facing decoder mode to the engine mode that names its files.
+
+    "kv" runs the "kv_graph" engines whether or not CUDA graphs are on.
+    "simple" is the retired single-engine decoder, kept as an alias so old
+    configs still start (the CLI also turns the prefill engine off for it).
+    """
+    return "kv_graph" if mode in ("kv", "simple") else mode
 
 
 def get_model_filename(
@@ -1953,8 +1629,8 @@ def get_model_filename(
     """
     Returns the compute-type- and decoder-mode-aware cached engine filename.
 
-    Each distinct compute type (float32, float16, int8), decoder mode (kv,
-    simple), workspace budget, and GPU architecture produces a separate cached
+    Each distinct compute type (float32, float16, int8), decoder engine
+    schema, workspace budget, and GPU architecture produces a separate cached
     engine file, preventing silent reuse of an engine built under different
     settings. The engine-schema tag additionally invalidates caches whose
     serialized layout no longer matches the loader, the ``sm<cc>`` tag keeps
@@ -1967,16 +1643,16 @@ def get_model_filename(
     Args:
         name (str): The model name (e.g. "tiny", "base.en").
         quant_mode (str): The quantization mode ("float32", "float16", or "int8").
-        decoder_mode (str | None): "kv", "kv_graph" or "simple"; defaults to
-            the builder's resolved mode (``effective_decoder_mode``, which folds
-            in the ``cuda_graphs`` setting).
+        decoder_mode (str | None): "kv_graph", or its aliases "kv" and the
+            retired "simple"; defaults to the builder's resolved mode
+            (``effective_decoder_mode``).
         max_workspace_mb (int | None): Per-engine TensorRT workspace budget in MiB;
             defaults to the builder's current ``max_workspace_size`` converted to MiB.
 
     Returns:
         str: Filename with the quant mode, schema, workspace, GPU architecture,
             and TensorRT version embedded
-            (e.g. "tiny_trt_float16_kv5_ws1024_sm89_trt11_2_1_2.pth").
+            (e.g. "tiny_trt_float16_kvgraph4_ws1024_sm89_trt11_2_1_2.pth").
 
     Raises:
         RuntimeError: If ``name`` is not a recognised model name or if
@@ -1984,7 +1660,9 @@ def get_model_filename(
     """
     if name not in MODEL_FILENAMES:
         raise RuntimeError(f"Model '{name}' is not supported by WhisperTRT.")
-    mode = decoder_mode or WhisperTRTBuilder.effective_decoder_mode()
+    mode = _canonical_decoder_mode(
+        decoder_mode or WhisperTRTBuilder.effective_decoder_mode()
+    )
     if mode not in _ENGINE_SCHEMA:
         raise RuntimeError(
             f"Unknown decoder_mode '{mode}'. Valid options: {list(_ENGINE_SCHEMA.keys())}"

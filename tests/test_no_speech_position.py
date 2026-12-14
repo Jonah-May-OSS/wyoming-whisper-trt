@@ -87,29 +87,6 @@ class _FakeKV:
         return SPEECH, self_kv  # greedy picks eot, so decoding ends here
 
 
-class TestDynamicKV:
-    def test_silence_at_sot_is_suppressed_even_if_last_position_disagrees(
-        self,
-    ) -> None:
-        decoder = _FakeKV(sot_logits=SILENT, last=SPEECH)
-        text, _, _ = _model(decoder)._decode_sequence_kv(_Tok(), _request(0.6))
-        assert text == ""
-        # One pass over the whole prompt; the gate reads its sot row.
-        assert decoder.prefills == [[SOT, LANG]]
-
-    def test_last_position_no_speech_does_not_gate(self) -> None:
-        # Silence read at the last position must not gate.
-        decoder = _FakeKV(sot_logits=SPEECH, last=SILENT)
-        _model(decoder)._decode_sequence_kv(_Tok(), _request(0.6))
-        assert decoder.prefills == [[SOT, LANG]]
-        assert decoder.steps == 1  # decoding went on past the prefill
-
-    def test_disabled_check_costs_no_extra_prefill(self) -> None:
-        decoder = _FakeKV(sot_logits=SILENT, last=SPEECH)
-        _model(decoder)._decode_sequence_kv(_Tok(), _request(None))
-        assert decoder.prefills == [[SOT, LANG]]
-
-
 class _FakeGraph(_FakeKV):
     """CUDA-graph decoder: ``prime`` prefills and readies the step graph."""
 
@@ -140,36 +117,6 @@ class TestGraph:
         decoder = _FakeGraph(SILENT, SPEECH)
         _model(decoder)._decode_sequence_kv_graph(_Tok(), _request(None))
         assert decoder.prefills == [[SOT, LANG]]
-
-
-class _FakeSimple:
-    """Single-engine decoder: final-position logits of the given prefix."""
-
-    def __init__(self, sot_logits: torch.Tensor, last: torch.Tensor) -> None:
-        self.sot_logits, self.last = sot_logits, last
-        self.lengths: list[int] = []
-
-    def __call__(self, tokens: torch.Tensor, xa: torch.Tensor) -> torch.Tensor:
-        self.lengths.append(tokens.shape[1])
-        return self.sot_logits if tokens.shape[1] == 1 else self.last
-
-
-class TestSimple:
-    def test_silence_at_sot_is_suppressed(self) -> None:
-        decoder = _FakeSimple(sot_logits=SILENT, last=SPEECH)
-        text, _, _ = _model(decoder)._decode_sequence_simple(_Tok(), _request(0.6))
-        assert text == ""
-        assert decoder.lengths == [1]
-
-    def test_speech_at_sot_decodes(self) -> None:
-        decoder = _FakeSimple(sot_logits=SPEECH, last=SPEECH)
-        _model(decoder)._decode_sequence_simple(_Tok(), _request(0.6))
-        assert decoder.lengths == [1, 2]
-
-    def test_disabled_check_costs_no_extra_pass(self) -> None:
-        decoder = _FakeSimple(sot_logits=SILENT, last=SPEECH)
-        _model(decoder)._decode_sequence_simple(_Tok(), _request(None))
-        assert decoder.lengths == [2]
 
 
 class TestGate:

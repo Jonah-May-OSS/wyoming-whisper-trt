@@ -188,14 +188,22 @@ def test_is_no_speech_gate() -> None:
 @pytest.mark.asyncio
 @pytest.mark.skipif(not _CUDA_AVAILABLE, reason="requires a CUDA GPU")
 @pytest.mark.parametrize(
-    ("compute_type", "decoder_mode"),
-    [("float16", "kv"), ("int8", "kv"), ("float16", "simple")],
+    ("compute_type", "decoder_mode", "extra_args"),
+    [
+        ("float16", "kv", ()),
+        ("int8", "kv", ()),
+        ("float16", "simple", ()),
+        ("float16", "kv", ("--no-cuda-graphs",)),
+    ],
 )
-async def test_wyoming_whisper_trt(compute_type: str, decoder_mode: str) -> None:
+async def test_wyoming_whisper_trt(
+    compute_type: str, decoder_mode: str, extra_args: tuple[str, ...]
+) -> None:
     """Transcribe a known WAV through the real server over TCP.
 
-    Covers both decoder modes: the KV-cached three-engine decoder and the
-    single-engine "simple" decoder.
+    The "simple" case covers the retired mode's alias: it must warn and still
+    transcribe with the KV-cached decoder. The --no-cuda-graphs case runs the
+    same engines with plain per-step launches.
     """
     port = _free_port()
     proc = await asyncio.create_subprocess_exec(
@@ -214,6 +222,7 @@ async def test_wyoming_whisper_trt(compute_type: str, decoder_mode: str) -> None
         decoder_mode,
         "--language",
         "en",
+        *extra_args,
         stdin=DEVNULL,
         stdout=PIPE,
         stderr=PIPE,
@@ -280,6 +289,10 @@ async def test_wyoming_whisper_trt(compute_type: str, decoder_mode: str) -> None
         assert _INT8_WARNING_FRAGMENT in stderr_buf.decode(errors="replace"), (
             "Expected the int8 accuracy warning in server logs"
         )
+    if decoder_mode == "simple":
+        assert "--decoder-mode simple is deprecated" in stderr_buf.decode(
+            errors="replace"
+        ), "Expected the simple deprecation warning in server logs"
 
 
 class _ExplodingModel:
