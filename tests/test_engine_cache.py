@@ -335,3 +335,28 @@ def test_abandoned_tmp_cleanup_spares_a_stalled_writer(tmp_path: Path) -> None:
         _reclaim_abandoned_tmp(str(tmp_path), target)
     assert stalled.exists(), "a locked writer's file must survive"
     assert not dead.exists(), "an unlocked abandoned file is removed"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock is POSIX-only")
+def test_abandoned_tmp_cleanup_waits_for_a_writer_still_creating(
+    tmp_path: Path,
+) -> None:
+    """A writer paused between mkstemp and its file lock keeps its file."""
+    from whisper_trt.model import (
+        _ABANDONED_TMP_SECONDS,
+        _reclaim_abandoned_tmp,
+        _tmp_creation_guard,
+    )
+
+    target = "base_en_trt_float16_kv4_ws1024_sm86.pth"
+    created = tmp_path / f"{target}.new.tmp"
+    old = time.time() - _ABANDONED_TMP_SECONDS - 60
+    with _tmp_creation_guard(str(tmp_path), target, cleanup=False):
+        # Created but not yet locked, and old enough to look abandoned.
+        created.write_bytes(b"")
+        os.utime(created, (old, old))
+        _reclaim_abandoned_tmp(str(tmp_path), target)
+        assert created.exists(), "cleanup must not race a writer's creation"
+    # Once no writer is creating, an unlocked old file is abandoned.
+    _reclaim_abandoned_tmp(str(tmp_path), target)
+    assert not created.exists()

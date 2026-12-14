@@ -42,7 +42,8 @@ import zipfile
 
 if sys.platform != "win32":  # Windows cannot unlink an open file anyway.
     import fcntl
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -423,17 +424,62 @@ def _lock_tmp(fd: int) -> None:
         fcntl.flock(fd, fcntl.LOCK_EX)
 
 
+@contextmanager
+def _tmp_creation_guard(
+    directory: str, target_name: str, *, cleanup: bool
+) -> Iterator[bool]:
+    """Keep cleanup out while a writer creates and locks its temporary file.
+
+    Writers hold a shared lock on a per-target guard file from before mkstemp
+    until _lock_tmp holds, so no window exists in which a live writer's file is
+    unlocked. Cleanup takes the guard exclusively without waiting and yields
+    False when a writer is mid-creation; it then skips this round, which only
+    delays reclaiming disk space. The guard file is never deleted: unlinking a
+    lock file lets two processes lock different inodes. Windows needs no guard
+    (an open file cannot be unlinked there) and always yields True.
+    """
+    if sys.platform == "win32":
+        yield True
+        return
+    try:
+        fd = os.open(
+            os.path.join(directory, f".{target_name}.lock"),
+            os.O_RDWR | os.O_CREAT,
+            0o644,
+        )
+    except OSError:
+        # Cleanup without the guard could race a writer, so skip it; a writer
+        # proceeds, since the guard only protects it from cleanup.
+        yield not cleanup
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB if cleanup else fcntl.LOCK_SH)
+        except OSError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
 def _reclaim_abandoned_tmp(directory: str, target_name: str) -> None:
     """Delete temporary copies of ``target_name`` left by killed builders.
 
     Each is a partial multi-GB checkpoint that nothing will ever read. A file
     goes only when it is idle for ``_ABANDONED_TMP_SECONDS`` and no process
     holds its lock (see _lock_tmp), so a writer that stalls for longer than the
-    age limit keeps its file. The age limit also covers the instant between
-    mkstemp creating a file and its writer locking it. On Windows an open file
-    cannot be unlinked, which protects writers there. Best effort: a failure to
-    list or delete is ignored, since it only costs disk space.
+    age limit keeps its file. The creation guard covers the gap between mkstemp
+    creating a file and its writer locking it. On Windows an open file cannot
+    be unlinked, which protects writers there. Best effort: a failure to list
+    or delete is ignored, since it only costs disk space.
     """
+    with _tmp_creation_guard(directory, target_name, cleanup=True) as acquired:
+        if acquired:
+            _reclaim_unlocked_tmp(directory, target_name)
+
+
+def _reclaim_unlocked_tmp(directory: str, target_name: str) -> None:
     prefix = f"{target_name}."
     cutoff = time.time() - _ABANDONED_TMP_SECONDS
     try:
@@ -1473,14 +1519,23 @@ class WhisperTRTBuilder:
         # separate PID namespaces) never write through the same file.
         out_dir, out_name = os.path.split(os.path.abspath(output_path))
         _reclaim_abandoned_tmp(out_dir, out_name)
-        fd, tmp_path = tempfile.mkstemp(
-            dir=out_dir, prefix=f"{out_name}.", suffix=_TMP_SUFFIX
-        )
+        # The guard keeps cleanup out until this file is locked, and the lock
+        # holds until it is published, so cleanup by another builder can never
+        # take it however long the writer stalls.
+        with _tmp_creation_guard(out_dir, out_name, cleanup=False):
+            fd, tmp_path = tempfile.mkstemp(
+                dir=out_dir, prefix=f"{out_name}.", suffix=_TMP_SUFFIX
+            )
+            try:
+                _lock_tmp(fd)
+            except BaseException:
+                try:
+                    os.close(fd)
+                finally:
+                    Path(tmp_path).unlink(missing_ok=True)
+                raise
         try:
             with os.fdopen(fd, "wb") as f:
-                # Locked until published, so cleanup by another builder can
-                # never take this file however long the write stalls.
-                _lock_tmp(f.fileno())
                 torch.save(checkpoint, f)
                 f.flush()
                 os.fsync(f.fileno())
