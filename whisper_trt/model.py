@@ -434,9 +434,11 @@ def _tmp_creation_guard(
     until _lock_tmp holds, so no window exists in which a live writer's file is
     unlocked. Cleanup takes the guard exclusively without waiting and yields
     False when a writer is mid-creation; it then skips this round, which only
-    delays reclaiming disk space. The guard file is never deleted: unlinking a
-    lock file lets two processes lock different inodes. Windows needs no guard
-    (an open file cannot be unlinked there) and always yields True.
+    delays reclaiming disk space. A writer that cannot take the guard raises
+    OSError rather than create a file cleanup could race. The guard file is
+    never deleted: unlinking a lock file lets two processes lock different
+    inodes. Windows needs no guard (an open file cannot be unlinked there) and
+    always yields True.
     """
     if sys.platform == "win32":
         yield True
@@ -448,14 +450,17 @@ def _tmp_creation_guard(
             0o644,
         )
     except OSError:
-        # Cleanup without the guard could race a writer, so skip it; a writer
-        # proceeds, since the guard only protects it from cleanup.
-        yield not cleanup
+        if not cleanup:
+            raise
+        # Cleanup without the guard could race a writer: skip this round.
+        yield False
         return
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB if cleanup else fcntl.LOCK_SH)
         except OSError:
+            if not cleanup:
+                raise
             yield False
             return
         yield True

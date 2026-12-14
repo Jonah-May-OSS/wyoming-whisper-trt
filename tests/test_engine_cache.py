@@ -360,3 +360,22 @@ def test_abandoned_tmp_cleanup_waits_for_a_writer_still_creating(
     # Once no writer is creating, an unlocked old file is abandoned.
     _reclaim_abandoned_tmp(str(tmp_path), target)
     assert not created.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock is POSIX-only")
+def test_writer_stops_when_the_creation_guard_is_unavailable(
+    tmp_path: Path,
+) -> None:
+    """Without the guard a writer raises instead of racing cleanup."""
+    from whisper_trt.model import _tmp_creation_guard
+
+    target = "base_en_trt_float16_kv4_ws1024_sm86.pth"
+    # A directory where the guard file belongs makes opening it fail.
+    (tmp_path / f".{target}.lock").mkdir()
+    with (
+        pytest.raises(IsADirectoryError),
+        _tmp_creation_guard(str(tmp_path), target, cleanup=False),
+    ):
+        pytest.fail("a writer must not run without the guard")
+    with _tmp_creation_guard(str(tmp_path), target, cleanup=True) as acquired:
+        assert not acquired, "cleanup skips the round instead"
