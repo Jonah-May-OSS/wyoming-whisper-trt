@@ -93,7 +93,10 @@ jobs:
     steps:
       # wait-on-check-action-ts self-fails if the check's conclusion is not in
       # allowed-conclusions, so no separate "fail if" gate step is needed.
+      # ruff.yml runs on pull requests only, so on a push to main there is no
+      # ruff check to wait for and the wait fails with "never run against this ref".
       - name: Wait for Ruff check
+        if: github.event_name == 'pull_request'
         uses: matiasalbarello/wait-on-check-action-ts@8087812521cdb59ebc7751984b31b17209b30eeb # v1.2.0
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
