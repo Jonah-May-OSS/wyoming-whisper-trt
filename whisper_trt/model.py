@@ -34,10 +34,16 @@ import logging
 import os
 import pickle
 import re
+import sys
+import tempfile
 import time
 import wave
 import zipfile
-from collections.abc import Callable
+
+if sys.platform != "win32":  # Windows cannot unlink an open file anyway.
+    import fcntl
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -396,6 +402,115 @@ def _reclaim_memory() -> None:
         torch.cuda.empty_cache()
     if _MALLOC_TRIM is not None:
         _MALLOC_TRIM(0)
+
+
+# Suffix of a checkpoint being written. Cache discovery matches names ending in
+# the checkpoint extension only, so these are never mistaken for an engine.
+_TMP_SUFFIX = ".tmp"
+# A temporary checkpoint only exists for the seconds torch.save takes, and its
+# mtime moves while it is written. One untouched for this long belongs to a
+# builder that was killed (OOM, eviction) before its cleanup ran.
+_ABANDONED_TMP_SECONDS = 3600
+
+
+def _lock_tmp(fd: int) -> None:
+    """Hold an exclusive advisory lock on a temporary checkpoint being written.
+
+    The lock lives as long as the writer process holds the file open, however
+    long it stalls, and the kernel drops it when the process dies. That is what
+    tells _reclaim_abandoned_tmp an active writer's file from a dead one's.
+    """
+    if sys.platform != "win32":
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+
+@contextmanager
+def _tmp_creation_guard(
+    directory: str, target_name: str, *, cleanup: bool
+) -> Generator[bool]:
+    """Keep cleanup out while a writer creates and locks its temporary file.
+
+    Writers hold a shared lock on a per-target guard file from before mkstemp
+    until _lock_tmp holds, so no window exists in which a live writer's file is
+    unlocked. Cleanup takes the guard exclusively without waiting and yields
+    False when a writer is mid-creation; it then skips this round, which only
+    delays reclaiming disk space. A writer that cannot take the guard raises
+    OSError rather than create a file cleanup could race. The guard file is
+    never deleted: unlinking a lock file lets two processes lock different
+    inodes. Windows needs no guard (an open file cannot be unlinked there) and
+    always yields True.
+    """
+    if sys.platform == "win32":
+        yield True
+        return
+    try:
+        fd = os.open(
+            os.path.join(directory, f".{target_name}.lock"),
+            os.O_RDWR | os.O_CREAT,
+            0o644,
+        )
+    except OSError:
+        if not cleanup:
+            raise
+        # Cleanup without the guard could race a writer: skip this round.
+        yield False
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB if cleanup else fcntl.LOCK_SH)
+        except OSError:
+            if not cleanup:
+                raise
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
+def _reclaim_abandoned_tmp(directory: str, target_name: str) -> None:
+    """Delete temporary copies of ``target_name`` left by killed builders.
+
+    Each is a partial multi-GB checkpoint that nothing will ever read. A file
+    goes only when it is idle for ``_ABANDONED_TMP_SECONDS`` and no process
+    holds its lock (see _lock_tmp), so a writer that stalls for longer than the
+    age limit keeps its file. The creation guard covers the gap between mkstemp
+    creating a file and its writer locking it. On Windows an open file cannot
+    be unlinked, which protects writers there. Best effort: a failure to list
+    or delete is ignored, since it only costs disk space.
+    """
+    with _tmp_creation_guard(directory, target_name, cleanup=True) as acquired:
+        if acquired:
+            _reclaim_unlocked_tmp(directory, target_name)
+
+
+def _reclaim_unlocked_tmp(directory: str, target_name: str) -> None:
+    prefix = f"{target_name}."
+    cutoff = time.time() - _ABANDONED_TMP_SECONDS
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    for name in names:
+        if not (name.startswith(prefix) and name.endswith(_TMP_SUFFIX)):
+            continue
+        path = os.path.join(directory, name)
+        try:
+            if not os.path.isfile(path) or os.stat(path).st_mtime >= cutoff:
+                continue
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            if sys.platform != "win32":
+                # Held by a live writer: leave it alone.
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.unlink(path)
+            logger.info("Removed abandoned temporary checkpoint %s", path)
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
 
 
 # Directory of bundled mono 16 kHz speech clips used to calibrate INT8
@@ -1404,15 +1519,32 @@ class WhisperTRTBuilder:
         _reclaim_memory()
         # Write beside the target and rename into place, so a build killed
         # mid-write (OOM, pod eviction) never leaves a truncated checkpoint at
-        # the cache path for the next start to trip over.
-        # The pid keeps two builders sharing a cache dir off each other's file.
-        tmp_path = f"{output_path}.{os.getpid()}.tmp"
+        # the cache path for the next start to trip over. mkstemp creates the
+        # file exclusively, so two builders sharing a cache dir (even ones in
+        # separate PID namespaces) never write through the same file.
+        out_dir, out_name = os.path.split(os.path.abspath(output_path))
+        _reclaim_abandoned_tmp(out_dir, out_name)
+        # The guard keeps cleanup out until this file is locked, and the lock
+        # holds until it is published, so cleanup by another builder can never
+        # take it however long the writer stalls.
+        with _tmp_creation_guard(out_dir, out_name, cleanup=False):
+            fd, tmp_path = tempfile.mkstemp(
+                dir=out_dir, prefix=f"{out_name}.", suffix=_TMP_SUFFIX
+            )
+            try:
+                _lock_tmp(fd)
+            except BaseException:
+                try:
+                    os.close(fd)
+                finally:
+                    Path(tmp_path).unlink(missing_ok=True)
+                raise
         try:
-            with open(tmp_path, "wb") as f:
+            with os.fdopen(fd, "wb") as f:
                 torch.save(checkpoint, f)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_path, output_path)
+                os.replace(tmp_path, output_path)
         finally:
             Path(tmp_path).unlink(missing_ok=True)
 
@@ -1742,6 +1874,40 @@ def get_model_filename(
     )
 
 
+def find_cached_workspaces_mb(
+    directory: str | os.PathLike[str],
+    name: str,
+    quant_mode: str,
+    decoder_mode: str | None = None,
+) -> list[int]:
+    """Return the workspaces of every engine cached for this configuration.
+
+    Largest first, the order to try them in (see find_cached_workspace_mb).
+    Empty when there is no matching engine or the directory cannot be read.
+    """
+    template = get_model_filename(name, quant_mode, decoder_mode, max_workspace_mb=0)
+    prefix, suffix = template.split("_ws0_", 1)
+    pattern = re.compile(re.escape(prefix) + r"_ws(\d+)_" + re.escape(suffix) + r"\Z")
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    found = []
+    for n in names:
+        m = pattern.match(n)
+        # Only regular files whose name is exactly what get_model_filename
+        # would produce for that budget: "ws04096" parses as 4096 but the
+        # caller would then look for "ws4096", and a directory with an
+        # engine's name would win the max and then fail to load.
+        if (
+            m
+            and str(int(m.group(1))) == m.group(1)
+            and os.path.isfile(os.path.join(directory, n))
+        ):
+            found.append(int(m.group(1)))
+    return sorted(found, reverse=True)
+
+
 def find_cached_workspace_mb(
     directory: str | os.PathLike[str],
     name: str,
@@ -1763,15 +1929,44 @@ def find_cached_workspace_mb(
         int | None: The cached engine's workspace in MiB, or None when there is
             no matching engine (or the directory cannot be read).
     """
-    template = get_model_filename(name, quant_mode, decoder_mode, max_workspace_mb=0)
-    prefix, suffix = template.split("_ws0_", 1)
-    pattern = re.compile(re.escape(prefix) + r"_ws(\d+)_" + re.escape(suffix) + r"\Z")
+    found = find_cached_workspaces_mb(directory, name, quant_mode, decoder_mode)
+    return found[0] if found else None
+
+
+def _file_identity(path: str) -> tuple[int, int, int, int] | None:
+    """Return (device, inode, size, mtime_ns) for ``path``, or None if absent."""
     try:
-        names = os.listdir(directory)
-    except OSError:
+        st = os.stat(path)
+    except FileNotFoundError:
         return None
-    found = [int(m.group(1)) for n in names if (m := pattern.match(n))]
-    return max(found) if found else None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _discard_unusable(
+    path: str, seen: tuple[int, int, int, int] | None, err: Exception
+) -> bool:
+    """Delete the unusable checkpoint at ``path`` if it is still the one read.
+
+    Engine checkpoints are multi-GB, so the dead copy is dropped rather than
+    renamed aside. Only when it is still the file this start read: another
+    process sharing the cache dir may already have published a replacement
+    (os.replace gives it a new inode), and deleting that would force a second
+    multi-GB build. missing_ok: that process may also have unlinked it.
+
+    Returns:
+        bool: False when another process replaced the file, which is then worth
+            loading; True when the dead copy was removed (or already gone).
+    """
+    if _file_identity(path) != seen:
+        logger.warning(
+            "Unusable TRT checkpoint at %s was replaced by another process: %s",
+            path,
+            err,
+        )
+        return False
+    logger.warning("Discarding unusable TRT checkpoint at %s: %s", path, err)
+    Path(path).unlink(missing_ok=True)
+    return True
 
 
 def load_trt_model(
@@ -1780,8 +1975,22 @@ def load_trt_model(
     build: bool = True,
     verbose: bool = False,
     language: str = "auto",
+    repair: bool | None = None,
+    fallbacks: Sequence[str] = (),
 ) -> WhisperTRT:
-    """Load (or build and then load) a TensorRT Whisper model by name."""
+    """Load (or build and then load) a TensorRT Whisper model by name.
+
+    Args:
+        repair: Whether an unusable checkpoint at ``path`` (another GPU or
+            TensorRT version, truncated, or not a WhisperTRT checkpoint) may be
+            deleted and rebuilt. Defaults to True for the managed cache path
+            (``path=None``) and False for a caller-supplied path, which may be
+            a file this library does not own: pass True to opt in.
+        fallbacks: Other checkpoints of the same model (built with another
+            workspace budget) to try, in order, when the one at ``path`` is
+            unusable and ``repair`` is on, before paying for a rebuild. Each
+            one that is unusable too is discarded the same way.
+    """
     logger.debug(
         "Loading TRT model '%s' with compute_type=%s (quant_mode=%s, fp16_mode=%s)",
         name,
@@ -1795,6 +2004,8 @@ def load_trt_model(
     # determine on-disk path — include quant_mode and workspace in filename to avoid
     # silent reuse of an engine built under different settings.
 
+    if repair is None:
+        repair = path is None
     if path is None:
         filename = get_model_filename(
             name,
@@ -1817,6 +2028,7 @@ def load_trt_model(
         # lifetime rather than an inference-shaped one.
         _reclaim_memory()
 
+    seen = _file_identity(path)
     try:
         trt_model = builder.load(path)
     except IncompatibleEngineError as err:
@@ -1824,16 +2036,33 @@ def load_trt_model(
         # different TRT version, or truncated). Filenames are arch-keyed, so
         # this should be rare, but discard the unusable file and rebuild once
         # rather than dying on a cache we know is dead.
-        if not build:
+        if not (build and repair):
             raise
-        logger.warning("Rebuilding unusable TRT checkpoint at %s: %s", path, err)
-        # Engine checkpoints are multi-GB, so drop the dead copy rather than
-        # renaming it aside. missing_ok: another process sharing this cache dir
-        # may have reached the same conclusion and unlinked it first.
-        Path(path).unlink(missing_ok=True)
-        builder.build(path, verbose=verbose)
-        _reclaim_memory()
-        trt_model = builder.load(path)
+        trt_model = None
+        if _discard_unusable(path, seen, err):
+            # A checkpoint from another workspace budget is just as valid for
+            # this GPU and TensorRT version, and loading it costs seconds where
+            # a rebuild costs minutes and GBs of transient memory.
+            for alt in fallbacks:
+                alt_seen = _file_identity(alt)
+                if alt_seen is None:
+                    continue
+                try:
+                    trt_model = builder.load(alt)
+                except IncompatibleEngineError as alt_err:
+                    _discard_unusable(alt, alt_seen, alt_err)
+                    continue
+                except FileNotFoundError:
+                    # Another process sharing the cache dir discarded it.
+                    continue
+                logger.info("Loaded cached TRT checkpoint %s instead.", alt)
+                break
+        if trt_model is None:
+            if not os.path.exists(path):
+                logger.warning("Rebuilding TRT checkpoint at %s.", path)
+                builder.build(path, verbose=verbose)
+                _reclaim_memory()
+            trt_model = builder.load(path)
 
     # Transcribe one window of silence before handing the model back. This is
     # the only check that exercises all three engines end to end -- encoder,

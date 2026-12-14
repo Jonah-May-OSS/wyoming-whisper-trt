@@ -422,6 +422,11 @@ python script/lint          # ruff + ty
 python script/test          # pytest
 ```
 
+`script/setup` installs `torch2trt` as a copy, not in editable mode, and
+`script/run` skips setup once `torch2trt` imports. After a pull that moves the
+`torch2trt` submodule, run `git submodule update` and then
+`python script/setup --dev` again, or the venv keeps the old torch2trt.
+
 ### Testing and linting
 
 - **[Ruff](https://github.com/astral-sh/ruff)** — linting, formatting and

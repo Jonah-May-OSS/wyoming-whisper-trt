@@ -151,7 +151,7 @@ def _run_single(args: argparse.Namespace) -> int:
     sys.path.insert(0, str(PROGRAM_DIR))
     from whisper_trt.model import load_trt_model
 
-    runs = max(1, args.runs)
+    runs = args.runs
 
     t0 = time.perf_counter()
     model = load_trt_model(
@@ -422,6 +422,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
 
+    # Checked before either mode, so the child never measures a different
+    # count than the parent records in --json.
+    if args.runs < 1:
+        print("--runs must be at least 1", file=sys.stderr)
+        return 2
     if args.single is not None:
         if args.out is None:
             print("--single requires --out", file=sys.stderr)
