@@ -1,0 +1,355 @@
+# Plan: torch-free lean runtime image + separate engine-builder image
+
+**Goal:** The server image that runs in production carries no torch, no torch2trt,
+no ONNX/ModelOpt toolchain and no full TensorRT builder. It loads prebuilt engines
+with the TensorRT **lean** runtime (`tensorrt-lean`), does everything else with
+numpy and cuda-python, and transcribes exactly what today's image transcribes at
+the same or better latency. Engines are built by a second, torch-carrying
+**builder image**, run as a k8s initContainer or a compose one-shot service. Done
+means both images publish from CI, the lab k3s deployment runs on them, and the
+savings below are measured on the real images.
+
+**Why:** smaller images pull faster on updates, and every MiB of host RAM / VRAM
+freed is room for a larger model, which matters most on unified-memory Jetson.
+
+**Out of scope:**
+- Rewriting the server in Go/Rust *before* the torch-free runtime lands (measured
+  earlier: the Python server is not the bottleneck today). Phase 6 measures it
+  again on the slimmed stack; a port is only planned if those numbers justify it.
+- Changing model quality, decoding strategy (greedy stays greedy) or the Wyoming
+  protocol surface.
+- Jetson/iGPU getting the *lean* runtime (JetPack ships its own TensorRT; see
+  Phase 5, which only makes it torch-free if JetPack allows it).
+- Deleting the stale engine files on the lab PVC (separate, needs explicit OK).
+
+**Status:** Phase 1 of 6 — in progress (approved 2026-12-14)
+
+### Baseline and measured potential (lab k3s pod, 12 GB sm89 GPU, TRT 11.5.0.63, base.en kv_graph fp16, 2026-12-14)
+
+| | Today | Target | Saving |
+|---|---|---|---|
+| TRT runtime libs on disk | ~838 MB (libnvinfer + plugin + onnxparser + bindings) | ~110 MB (`tensorrt_lean_libs`) | −728 MB (−87%) |
+| TRT builder resources (sm75–sm120 + ptx) | 1,844 MB in the runtime image | 0 (builder image only) | −1,844 MB |
+| torch + CUDA wheels, ONNX/ModelOpt stack | in the runtime image | 0 (builder image only) | measured in P4 |
+| RSS, engines loaded, TRT only (no torch) | 546 MiB (full TRT) | 280 MiB (lean) | −266 MiB (−49%) |
+| Engine step latency (p50) | enc 1.06 ms, step 0.58, prefill 0.51, cross 0.21 | same (within noise) | 0 |
+| Engine outputs, lean vs full on same VC engine | — | bit-identical | — |
+
+Whole-process RSS/VRAM with torch removed (torch's CUDA context, caching
+allocator and cuBLAS workspace) is not yet measured end to end; P2 measures it.
+
+---
+
+## Phase 1: Engines own the whole decode step
+
+Today torch still runs part of every decode step *outside* the TensorRT engines:
+token + positional embedding, the final LayerNorm, the logits matmul against the
+tied embedding, argmax, and the KV-cache scatter. A torch-free runtime cannot
+exist until those live inside the engines. This phase is the riskiest unknown
+(graph capture, numerics, latency), so it goes first, and it ships on its own with
+the current torch runtime.
+
+**Milestone:** The kv_graph decoder engines take token ids + position and return
+the next token id (and grown KV); the Python decode loop does no torch math.
+Transcripts are unchanged and step latency is no worse. Check:
+`uv run pytest tests -q` passes, and `.venv/bin/python script/parity --ref <live ckpt> --new <new ckpt>`
+(written in T1) reports identical text on every fixture clip and a step p50 within
++3% of baseline on the lab pod.
+
+**Decide:**
+- **Argmax inside the engine vs logits out.** Recommend: argmax in-engine (TopK k=1)
+  for the step graph, and **also** return the SOT-position logits from prefill only,
+  because the no-speech gate needs a softmax over them
+  (`whisper_trt/model.py:1014`). Returning logits every step costs a 51,864-wide
+  readback per token.
+- **Engine-file compatibility.** New engines change I/O, so old cached checkpoints
+  must be rebuilt. Recommend: bump `whisper_trt_version` in the checkpoint and the
+  cache filename tag so old files are ignored, not misread.
+
+### Interfaces
+
+- Prefill today: embeddings + mask in torch, engine, then `ln` + logits matmul in
+  torch — `whisper_trt/_decoder.py:379-396`.
+- Step today: same shape for one token — `whisper_trt/_decoder.py:398-415`.
+- Graph step body: engine enqueue, then `index_copy_` KV scatter, `ln`, `matmul`,
+  `argmax`, `pos += 1` in torch, all captured — `whisper_trt/_decoder.py:556-568`;
+  capture `whisper_trt/_decoder.py:570-584`.
+- Decoder non-engine state (embedding, positional, `ln`, mask) loaded from
+  `text_decoder_extra_state` — `whisper_trt/model.py:1713-1733` (kv/simple only since T4).
+- Engine builders (torch2trt, `use_onnx=True`) — `whisper_trt/model.py:1273-1519`.
+- Decode loops that consume logits — `whisper_trt/model.py:688-727` (graph),
+  `760-767` (simple), `813-829` (kv); no-speech gate `1014-1015`.
+
+### Tasks
+
+- [x] **T1 — Parity + latency harness**
+  Changes: `script/parity` (new): load two checkpoints, transcribe the fixture
+  clips (resampling correctly — the lamp clip is not 16 kHz), diff texts, report
+  per-engine and per-transcribe p50/p90 · Check: run it live-vs-live on the pod →
+  identical, two runs agree within noise · Depends on: —
+  > **Summary:** `script/parity` (extensionless, like the other scripts). Each checkpoint
+  > runs in its own child process, ref/new alternated per round; audio is decoded by
+  > ffmpeg to 16 kHz mono (no whisper/torch), so it keeps working in Phase 2. Exits 1 on
+  > any text diff, nondeterminism, or `--max-slowdown-pct` breach. Live-vs-live on the pod
+  > (4 clips × 20 runs × 2 rounds): all texts identical, the lamp clip now reads
+  > correctly, p50 deltas −0.6…+1.6 %, total +0.4 %. Not done: per-engine timings (only
+  > per-transcribe) and VRAM (child pids aren't visible to nvidia-smi in the container);
+  > T2 adds a per-engine step timing if the transcribe total is too coarse for the +3 % gate.
+- [x] **T2 — Fold embed + LN + logits + argmax into the step engine**
+  Changes: the step module wrapped for export in `whisper_trt/model.py` /
+  `_decoder.py`; inputs `token_id:int32[1,1]`, `pos:int32[1]`, `self_kv`, `cross_kv`;
+  outputs `next_token:int32[1]`, `new_kv`. KV scatter by device-side `pos` moves
+  into the graph (ScatterElements) if TRT builds it cleanly, else stays a separate
+  tiny kernel noted in the summary · Check: parity harness identical on the pod,
+  step p50 ≤ +3% · Depends on: T1
+  > **Summary:** `FusedGraphDecoderStep` (tag `kvgraph2`): token+pos in; next token,
+  > new K/V and logits out (logits kept for the no-speech check); the mask is derived
+  > from `pos` in-engine. Deviations: I/O is int64 (`index_copy_` needs it); the K/V
+  > scatter stays a torch kernel (TRT can't alias the cache in/out). Needed a torch2trt
+  > fix (flattener dropped int tensors), submodule bumped (Jonah-May-OSS/torch2trt#20).
+  > A/B on glados-02 (RTX 3050, sm86; both engines built there, 3×30 runs, 4 clips):
+  > texts identical; p50 73.41 → 70.26 ms (−3.15 ms, −4.3%), no-prefill 91.73 → 84.29
+  > (−7.44, −8.1%). Costs until T4 drops the torch copy of the embedding: step engine
+  > 44.9 → 94.8 MB, ckpt 305.0 → 336.7 MB (+31.7, +10.4%), VRAM 540 → 550 MiB (+10,
+  > +1.9%); steady RSS 1568 → 1547 MiB (−21, −1.3%), load peak 1581 → 1752 (+171).
+- [x] **T3 — Same for prefill (token ids in; first token + SOT logits out)**
+  Changes: prefill export + `KVDecoder.prefill` · Check: parity identical incl. the
+  no-speech gate on silence · Depends on: T2
+  > **Summary:** `FusedPrefillDecoder` (tags `kv5`/`kvgraph3`): int64 token ids + cross K/V
+  > in; next token, self K/V, last-row logits and SOT-row logits out. Positions and the
+  > causal mask are built in-engine, so the mask buffers are gone. Callers prefill once
+  > and gate on the SOT row, which removes the second prefill when the no-speech gate is
+  > on. Needed int64 in torch2trt's dtype map (Jonah-May-OSS/torch2trt#20, bumped).
+  > A/B on glados-02 (3×30 runs, 4 clips, both modes): texts identical; graph p50 70.20
+  > → 69.11 ms (−1.09, −1.6%), kv 77.20 → 76.14 (−1.06, −1.4%). The no-speech gate makes
+  > the same call on all 6 inputs in both modes (silence 0.937, noise 0.838, speech ≤
+  > 0.024; probabilities within 9e-4 of REF). Costs until T4/T5 drop the torch copy of
+  > the embedding: prefill engine 44.9 → 96.0 MB; ckpt 336.7 → 420.2 MB (+83.5, +24.8%;
+  > engine blobs pickle at ~1.56× their size, a Phase 2 converter item); VRAM 550 → 594
+  > MiB graph (+44, +8.0%), 500 → 532 kv (+32, +6.4%).
+- [x] **T4 — Simplify decode loops and drop torch math from them**
+  Changes: `whisper_trt/model.py` decode loops, `_decoder.py` graph decoder;
+  remove `text_decoder_extra_state` from new checkpoints (bump version) ·
+  Check: `uv run pytest tests -q`; parity identical · Depends on: T3
+  > **Summary:** `TextDecoderTRTKVGraph.prime()` is the one prefill entry (engine, or the
+  > step-by-step fallback when a checkpoint has no prefill engine); the graph decoder holds
+  > no torch embedding/LN/state, and graph checkpoints (tag `kvgraph4`, so graph engines
+  > rebuild on first start) no longer carry `text_decoder_extra_state`. A/B on glados-02:
+  > texts and no-speech gate identical (graph); ckpt 420.2 → 367.9 MB (−52.3, −12.4%);
+  > VRAM graph 594 → 492 MiB (−102, −17.2%; torch alloc 152.6 → 49.7); p50 69.18 → 69.25
+  > ms (noise). kv/simple unchanged (still carry the extra state, see T5); one kv clip
+  > first read "Liam" vs "Leo", traced to TensorRT tactic nondeterminism (rebuilds of both
+  > REF and T4 matched REF exactly). pytest: same results as REF.
+- [x] **T5 — Decide simple/kv (non-graph) modes**
+  Changes: either port them to the new engines or retire them (they exist as
+  fallbacks) · Check: chosen modes pass parity · Depends on: T4
+  > **Summary:** Both retired; `TextDecoderTRTKVGraph` is the only decoder. `--no-cuda-graphs`
+  > now runs the same `kvgraph4` engines with plain per-step launches (`use_graph=False`),
+  > so it shares the checkpoint and never rebuilds. Measured base.en on glados-02 (device
+  > delta / p50, one short command): graph 492 MiB / 16.3 ms; graph no-prefill 372 / 20.1;
+  > no-graphs 492 / 17.0; old kv 532 / ~; simple 364 / 20.5. Simple saved only 8 MiB (2%)
+  > over `--no-prefill-engine`, under the 100 MiB bar, so `DECODER_MODE=simple` now warns
+  > and runs kv with prefill off; `kv`/`simple` alias to `kv_graph`. Texts and no-speech
+  > identical across all modes. −550 lines (old decoders, builders, scripts' simple paths).
+  > Fixed the build-OOM hint, which wrongly suggested `--no-prefill-engine` (prefill is
+  > always built). pytest: 172 passed (version tests need the full tree; pass on REF).
+
+### Close recap
+
+Closed 2026-12-14. The decoder engines now run the whole decode step: they take
+token ids and a position and return the next token, so the Python loop does no torch
+math per token. Against the pre-Phase-1 build on the lab RTX 3050 (base.en), every
+fixture clip transcribes identically. At fp16, the production setting, step time fell
+6.9% (summed p50 over four clips, 76.6 → 71.3 ms). At fp32 it rose 2.3%, inside the
+3% limit. Memory once loaded fell 91 MiB (−5.8%), but the peak while loading rose
+389 MiB (+25%) because more engines are read in at once; that moves to Phase 2, whose
+new checkpoint format can stream engines. Beyond the plan, the old simple and non-graph
+decoders were retired (about 550 lines). One engine set now serves every mode,
+`--no-cuda-graphs` included, and old cached engines rebuild by themselves on first start.
+
+Milestone check (2026-12-14, glados-02): pytest 173 passed, 1 skipped. `script/parity`
+gave PARITY OK on fp16 and fp32 pairs. Two lessons for later parity runs. Each side
+must run from its own code tree, because new code refuses old checkpoints. The
+baseline also has to be built at the same precision: `WhisperTRTBuilder.fp16_mode`
+defaults to False, and mixing fp32 with fp16 changed one word ("Liam"/"Leo").
+
+---
+
+## Phase 2: Torch-free inference runtime
+
+**Milestone:** With torch, torch2trt and `whisper` uninstalled from a venv, the
+server loads a converted checkpoint and transcribes every fixture identically to
+Phase 1. Check: `.venv/bin/python script/parity --ref <Phase 1 ckpt> --new <new ckpt>` against the Phase 1 checkpoint →
+identical, and `python -c "import wyoming_whisper_trt.__main__, sys; assert not {'torch','torch2trt','whisper'} & sys.modules.keys()"`;
+whole-process RSS and VRAM recorded vs Phase 1.
+
+**Decide:**
+- **Checkpoint format.** Today it is a torch pickle (`torch.load(..., weights_only=True)`,
+  `whisper_trt/model.py:1807`). Recommend: an uncompressed zip (or directory)
+  holding `manifest.json` (dims, version, decoder mode, engine names, TRT version,
+  VC flag) plus one `.engine` file per engine. No pickle at all, so it is also
+  safer than today, and engines can be mmapped/streamed into deserialize.
+- **Mel spectrogram on CPU (numpy) vs a small TRT engine.** Recommend: numpy on CPU
+  first (real-FFT over ≤30 s is a few ms; audio already arrives as numpy from
+  `handler.py:33-87`); move to an engine only if T3's timing says it is on the
+  critical path.
+- **CUDA access.** Recommend: `cuda-python` (`cuda.bindings.runtime`) for streams,
+  `cudaMalloc`, pinned host buffers, events and stream-capture graphs. It was
+  already used for the lean A/B and is small.
+
+### Interfaces
+
+- Engine loading via torch2trt `TRTModule.load_state_dict` + `SharedDeviceMemory` —
+  `whisper_trt/model.py:76-127, 229-239, 1693-1700, 1751-1784`. The replacement
+  deserializes plans with `trt.Runtime(...).deserialize_cuda_engine` and keeps one
+  shared scratch allocation via `context.device_memory` /
+  `create_execution_context(ExecutionContextAllocationStrategy.USER_MANAGED)`.
+- Tokenizer: `whisper.tokenizer.get_tokenizer` is tiktoken-backed but
+  `import whisper` imports torch — `whisper_trt/model.py:50, 546-585, 1677-1683, 1841-1846`.
+  Vendor the tokenizer (MIT) + its `.tiktoken` vocab files.
+- Mel: `whisper.audio.log_mel_spectrogram(..., device="cuda")` —
+  `whisper_trt/model.py:848-855`; needs the `mel_filters.npz` asset vendored.
+- Streams/graphs: `whisper_trt/model.py:522, 875-881, 946`;
+  `whisper_trt/_decoder.py:570-584, 756-793`.
+- Startup torch use: `wyoming_whisper_trt/__main__.py:23-25, 250, 266-267, 495-506, 564, 648`;
+  arch tag `whisper_trt/model.py:180-182`; workspace pick `whisper_trt/model.py:1103`.
+
+### Tasks
+
+- [ ] **T0 — Two-tree parity** (`script/parity`): `--ref-tree`/`--new-tree` so each
+  checkpoint's child runs from its own checkout (and its own `PYTHONPATH`), since new
+  code can't read the old format. The Phase 1 close used a pod-only patch for this.
+  Check: parity of the Phase 1 tree against itself via two trees reports OK.
+- [ ] **T1 — Checkpoint converter + reader** (`whisper_trt/ckpt.py`): write the new
+  format from the builder; read it with no torch. Stream engines into deserialize
+  rather than holding every engine's bytes at once: the Phase 1 load peak is 389 MiB
+  over steady RSS at fp16 (1,959 vs 1,479 MiB on base.en). Check: round-trip test,
+  and T5 shows the load peak no higher than steady RSS + one engine.
+- [ ] **T2 — Vendored tokenizer + numpy mel** (`whisper_trt/text.py`, `whisper_trt/audio.py`).
+  Check: unit tests match `whisper`'s tokens and mel to fp tolerance on fixtures.
+- [ ] **T3 — cuda-python engine runner + graph capture** (`whisper_trt/runtime.py`):
+  buffers, shared scratch, stream capture of the step. Check: same token ids as
+  Phase 1 for each fixture.
+- [ ] **T4 — Torch-free `WhisperTRT.load/transcribe`**; startup info, arch tag and
+  workspace pick via cuda-python/NVML. Check: the milestone command.
+- [ ] **T5 — Measure** whole-process RSS, VRAM, startup time vs Phase 1 on the pod.
+
+### Close recap
+
+---
+
+## Phase 3: Lean runtime + version-compatible engines
+
+**Milestone:** The runtime imports `tensorrt_lean` (falling back to `tensorrt` when
+only the full wheel exists) and runs engines built with `VERSION_COMPATIBLE` +
+`EXCLUDE_LEAN_RUNTIME`. Check: parity identical vs Phase 2 on the pod;
+`pip list` in the runtime venv shows `tensorrt-lean-cu13` and no `tensorrt-cu13-libs`.
+
+**Decide:** None expected. (The A/B already showed identical outputs and latency.)
+
+### Tasks
+
+- [ ] **T1 — Builder sets VC flags** (`BuilderFlag.VERSION_COMPATIBLE`,
+  `EXCLUDE_LEAN_RUNTIME`) through torch2trt's config (`torch2trt/torch2trt.py:729`
+  creates the config; add a hook rather than monkeypatching); manifest records it.
+- [ ] **T2 — Runtime module selection** and a clear error when a non-VC engine meets
+  the lean runtime (`deserialize_cuda_engine` returns None today, silently).
+- [ ] **T3 — Requirements split**: `requirements-runtime.txt` (wyoming, numpy,
+  tiktoken, cuda-python, tensorrt-lean) vs `requirements-build.txt` (today's list).
+- [ ] **T4 — Lean latency at scale**: re-check `tensorrt-lean` step latency at long
+  context and on a larger model (only base.en was measured). Check: parity vs the full
+  runtime within +3% p50.
+
+### Close recap
+
+---
+
+## Phase 4: Two images
+
+**Milestone:** CI publishes `wyoming-whisper-trt` (runtime) and
+`wyoming-whisper-trt-builder`; the lab k3s deployment runs the builder as an
+initContainer into the engine PVC and the runtime as the server. Check:
+`docker image ls` sizes recorded; a `docker compose up` on a clean volume builds
+then serves, and a Wyoming transcribe of the fixture returns the expected text;
+pod RSS/VRAM recorded vs today.
+
+**Decide:**
+- **What the runtime does when no engine exists.** Recommend: exit with a clear
+  message naming the builder image, never try to build (it can't).
+- **Builder trigger.** Recommend: the builder is idempotent — exits 0 at once when
+  `manifest.json` matches model, compute type, GPU arch and TRT version, so it can
+  run on every pod start.
+- **Mixed GPUs** (lab: glados-01 RTX 4070 Ti sm89, glados-02 RTX 3050 sm86).
+  Engines only load on the SM they were built for, so the builder runs beside the
+  server (initContainer / same compose host and `NVIDIA_VISIBLE_DEVICES`), and the
+  volume holds one engine per GPU. Recommend: key on GPU name as well as SM (same-SM
+  cards load each other's engines but with untuned tactics and a TRT warning).
+  TRT hardware-compat (`AMPERE_PLUS`) as an opt-in only: one engine for both, slower,
+  no Turing/Jetson.
+
+### Tasks
+
+- [ ] **T1 — Builder CLI** (`python -m whisper_trt.build --model ... --data-dir ...`),
+  idempotent.
+- [ ] **T2 — Dockerfile targets**: `builder` (NGC TRT base, today's venv) and
+  `runtime` (ubuntu:24.04 + runtime venv only, keeping the venv-python assertion).
+- [ ] **T3 — Compose** one-shot `engine-builder` service with
+  `depends_on: condition: service_completed_successfully`; example k8s manifest
+  with the initContainer in `examples/`.
+- [ ] **T4 — CI** builds and pushes both images; README/DEPLOYMENT docs.
+- [ ] **T5 — Roll out** to the lab k3s and measure image size, pull time, startup,
+  RSS, VRAM, latency vs today.
+
+### Close recap
+
+---
+
+## Phase 5: Jetson / iGPU
+
+**Milestone:** `Dockerfile.igpu` runs the torch-free runtime on JetPack's TensorRT
+(full runtime; lean only if JetPack ships it), with the builder as a separate
+image or stage. Check: parity on the Jetson + RSS before/after.
+
+**Decide:** whether to start this before Phase 4 closes (it shares T1–T2 of Phase 4).
+Recommend after, so the x86 path is proven first.
+
+### Close recap
+
+---
+
+## Phase 6: Rust/Go vs Python benchmark on the slimmed stack
+
+**Milestone:** a written comparison (in `docs/benchmarks/`) of the torch-free Python
+runtime against a minimal Rust and/or Go prototype driving the *same* engines on
+the lab pod, giving raw numbers and % for: end-to-end transcribe p50/p99, host
+time per decode step, CPU %, RSS, startup to ready, and image size. Check: the
+prototype passes `script/parity` against the Python runtime (identical text) and
+the benchmark script reproduces the table.
+
+**Decide:**
+- **Rust or Go (or both).** TensorRT has only a C++ API, so either needs a thin C
+  shim (Rust via `cxx`/bindgen, Go via cgo). Recommend: measure the Python host
+  overhead first (T1); prototype in Rust only if that overhead is a material share
+  of latency, since the cgo per-call cost (~tens of ns to 100+ ns) eats into the very
+  savings being measured.
+- **What to prototype.** Recommend the hot path only (mel → encoder → decode loop
+  → detokenize, plus a bare Wyoming TCP handler), not the full server.
+
+### Tasks
+
+- [ ] **T1 — Profile the Python host path** on the Phase 3 runtime: per-step
+  Python/ctypes overhead vs GPU time (py-spy + CUDA events), mel and tokenizer
+  cost, Wyoming handler overhead, idle RSS/CPU. Gives the upper bound any port
+  could save.
+- [ ] **T2 — Prototype** (language per the decision) against the shipped engines
+  and `manifest.json`.
+- [ ] **T3 — Benchmark** both under the same clips/runs, ABAB order, and write the
+  comparison with a go/no-go recommendation.
+
+### Close recap
+
+---
+
+## Deferred
+
+- Delete the stale engine checkpoints on the lab PVC — needs explicit approval.

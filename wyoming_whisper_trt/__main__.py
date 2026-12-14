@@ -30,6 +30,7 @@ from whisper_trt import (
     WhisperTRT,
     WhisperTRTBuilder,
     auto_workspace_mb,
+    find_cached_workspaces_mb,
     get_device_arch_tag,
     get_model_filename,
     get_trt_version_tag,
@@ -336,10 +337,10 @@ def _parse_args() -> argparse.Namespace:
         default="kv",
         choices=["kv", "simple"],
         help=(
-            "Decoder implementation. 'kv' (default) caches attention K/V "
-            "across decode steps: ~2x lower latency, but builds three engines "
-            "that together cost ~600 MiB more VRAM. 'simple' is the original "
-            "single-engine decoder: lower VRAM, slower decode. See README."
+            "Decoder implementation. 'kv' (default, and the only one) caches "
+            "attention K/V across decode steps. 'simple' is deprecated: it "
+            "now runs 'kv' with --no-prefill-engine, which uses about as "
+            "little VRAM at the same speed. See README."
         ),
     )
     parser.add_argument(
@@ -350,10 +351,8 @@ def _parse_args() -> argparse.Namespace:
             "Disable CUDA-graph replay of the per-token decoder step (on by "
             "default with --decoder-mode kv). The decode loop is host-launch-"
             "bound, so replaying a captured graph roughly halves per-step time "
-            "and tightens the p99 tail; disabling it restores the dynamic step "
-            "engine. Note this selects a different step engine, so toggling it "
-            "builds (and caches) a separate checkpoint. No effect with "
-            "--decoder-mode simple, whose engine changes shape every token."
+            "and tightens the p99 tail; disabling it runs the same engines "
+            "with plain per-step launches (same checkpoint, no rebuild)."
         ),
     )
     parser.add_argument(
@@ -367,8 +366,7 @@ def _parse_args() -> argparse.Namespace:
             "large-v3) but adds latency, since the cache is then primed by "
             "replaying one decoder step per prompt token (+1.5 ms on "
             "base.en, +5 ms on small.en). Transcripts are unchanged. No "
-            "rebuild either way; ignored with --no-cuda-graphs or "
-            "--decoder-mode simple, which always load it."
+            "rebuild either way."
         ),
     )
     parser.add_argument(
@@ -517,25 +515,28 @@ async def main() -> None:
 
     # Select the decoder implementation (must precede get_model_filename, which
     # keys the cache on the decoder mode).
+    if args.decoder_mode == "simple":
+        # Retired in T5. Its one advantage was VRAM, and "kv" without the
+        # prefill engine matches it (8 MiB more on base.en) and decodes at
+        # least as fast, so honour the intent rather than refuse to start.
+        logger.warning(
+            "--decoder-mode simple is deprecated and now runs 'kv' with "
+            "--no-prefill-engine (about the same VRAM and speed). "
+            "To keep this setup and silence the warning, set DECODER_MODE=kv "
+            "and pass --no-prefill-engine (DECODER_MODE=kv alone also loads "
+            "the prefill engine, which uses more VRAM)."
+        )
+        args.decoder_mode = "kv"
+        args.prefill_engine = False
     WhisperTRTBuilder.decoder_mode = args.decoder_mode
     WhisperTRTBuilder.cuda_graphs = args.cuda_graphs
     WhisperTRTBuilder.load_prefill_engine = args.prefill_engine
     logger.debug(
-        "Decoder mode set to '%s' (cuda_graphs=%s -> engines '%s').",
+        "Decoder mode set to '%s' (engines '%s', cuda_graphs=%s).",
         args.decoder_mode,
-        args.cuda_graphs,
         WhisperTRTBuilder.effective_decoder_mode(),
+        args.cuda_graphs,
     )
-
-    # Resolve the build-time workspace budget. When unset, pick one from the
-    # model size and free VRAM (more generous for large models); an explicit
-    # --max-workspace-mb always wins. Does not control runtime VRAM.
-    WhisperTRTBuilder.max_workspace_explicit = args.max_workspace_mb is not None
-    if args.max_workspace_mb is None:
-        args.max_workspace_mb = auto_workspace_mb(model_name)
-        logger.debug("Auto-selected TensorRT workspace: %d MiB.", args.max_workspace_mb)
-    WhisperTRTBuilder.max_workspace_size = args.max_workspace_mb << 20
-    logger.debug("TensorRT max workspace set to %d MiB.", args.max_workspace_mb)
 
     # Set download directory to first data directory if not specified
     if not args.download_dir:
@@ -558,24 +559,60 @@ async def main() -> None:
     # Load Whisper TRT model
     try:
         logger.info("Loading Whisper TRT model '%s'...", model_name)
+        # Resolve the build-time workspace budget. When unset, pick one from the
+        # model size and free VRAM (more generous for large models); an explicit
+        # --max-workspace-mb always wins. Does not control runtime VRAM. This is
+        # inside the try because an unsupported model name raises from the
+        # cached-engine lookup, and it must get the same startup error as a
+        # failed load.
+        WhisperTRTBuilder.max_workspace_explicit = args.max_workspace_mb is not None
+        # Other cached budgets, tried in order if the chosen one is unusable.
+        fallback_mb: list[int] = []
+        if args.max_workspace_mb is None:
+            # An engine already on disk wins over a fresh pick: the fresh pick
+            # depends on how much VRAM happens to be free right now, and a
+            # different answer would rebuild an engine that already exists.
+            cached = find_cached_workspaces_mb(
+                download_path, model_name, WhisperTRTBuilder.get_compute_type()
+            )
+            if cached:
+                args.max_workspace_mb, *fallback_mb = cached
+                logger.debug(
+                    "Reusing cached engine's workspace: %d MiB.", args.max_workspace_mb
+                )
+            else:
+                args.max_workspace_mb = auto_workspace_mb(model_name)
+                logger.debug(
+                    "Auto-selected TensorRT workspace: %d MiB.", args.max_workspace_mb
+                )
+        WhisperTRTBuilder.max_workspace_size = args.max_workspace_mb << 20
+        logger.debug("TensorRT max workspace set to %d MiB.", args.max_workspace_mb)
+
         # The built TRT engine checkpoint lives in the download dir. Its
         # filename encodes compute type, decoder mode, workspace budget, and the
         # GPU compute capability, so a dir shared between machines with
         # different GPUs never yields an engine this device can't deserialize.
-        model_path = os.path.join(
-            args.download_dir,
-            get_model_filename(
-                model_name,
-                WhisperTRTBuilder.get_compute_type(),
-                max_workspace_mb=args.max_workspace_mb,
-            ),
-        )
+        def _engine_path(workspace_mb: int) -> str:
+            return os.path.join(
+                args.download_dir,
+                get_model_filename(
+                    model_name,
+                    WhisperTRTBuilder.get_compute_type(),
+                    max_workspace_mb=workspace_mb,
+                ),
+            )
+
+        model_path = _engine_path(args.max_workspace_mb)
         trt_model = load_trt_model(
             model_name,
             path=model_path,
             build=True,
             verbose=args.debug,
             language=args.language,
+            # The path is this server's own cache filename, so an unusable file
+            # there is safe to delete and rebuild.
+            repair=True,
+            fallbacks=[_engine_path(mb) for mb in fallback_mb],
         )
         logger.info("Whisper TRT model '%s' loaded successfully.", model_name)
         _log_runtime_configuration(model_name, args.language)

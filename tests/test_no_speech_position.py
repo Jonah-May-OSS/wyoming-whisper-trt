@@ -7,7 +7,7 @@ Upstream Whisper takes the probability from the logits *at*
 decode path hands to the gate, using stub decoders (no GPU needed).
 """
 
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import torch
@@ -16,10 +16,11 @@ pytest.importorskip("tensorrt")  # model.py needs TRT to import
 
 from torch import nn
 
-from whisper_trt._decoder import DecodeRequest
+from whisper_trt._decoder import DecodeRequest, PrefillResult
 from whisper_trt.model import WhisperTRT
 
 SOT, NO_SPEECH, EOT, LANG = 5, 2, 1, 6
+WORD = 0  # below eot, so it is transcript text
 VOCAB = 8
 
 
@@ -41,6 +42,7 @@ def _logits(peak: int) -> torch.Tensor:
 
 SILENT = _logits(NO_SPEECH)  # softmax ~1.0 on <|nospeech|>
 SPEECH = _logits(EOT)  # ~0 on <|nospeech|>; greedy picks eot
+FIRST_WORD = _logits(WORD)  # ~0 on <|nospeech|>; greedy picks a real token
 
 
 def _request(threshold: float | None) -> DecodeRequest:
@@ -57,8 +59,7 @@ def _request(threshold: float | None) -> DecodeRequest:
     )
 
 
-def _model(decoder: Any) -> Any:
-    # Any: the stub tokenizer and decoders only implement what each path uses.
+def _model(decoder: Any) -> WhisperTRT:
     model = WhisperTRT.__new__(WhisperTRT)
     nn.Module.__init__(model)
     model.decoder = decoder
@@ -66,112 +67,97 @@ def _model(decoder: Any) -> Any:
 
 
 class _FakeKV:
-    """Prefill returns ``sot_logits`` for the sot alone, ``last`` otherwise."""
+    """Prefill returns ``sot_logits`` at row 0 and ``last`` at the end."""
 
     def __init__(self, sot_logits: torch.Tensor, last: torch.Tensor) -> None:
         self.sot_logits, self.last = sot_logits, last
         self.prefills: list[list[int]] = []
+        self.steps = 0
 
     def compute_cross_kv(self, xa: torch.Tensor) -> torch.Tensor:
         return torch.zeros(1)
 
-    def prefill(self, ids: list[int], cross_kv: torch.Tensor) -> tuple[Any, Any]:
+    def prefill(self, ids: list[int], cross_kv: torch.Tensor) -> PrefillResult:
         self.prefills.append(list(ids))
-        return (self.sot_logits if ids == [SOT] else self.last), torch.zeros(1)
+        next_token = int(self.last.argmax(dim=-1)[0, -1].item())
+        return PrefillResult(next_token, self.last, self.sot_logits, torch.zeros(1))
 
-
-class TestDynamicKV:
-    def test_silence_at_sot_is_suppressed_even_if_last_position_disagrees(
-        self,
-    ) -> None:
-        decoder = _FakeKV(sot_logits=SILENT, last=SPEECH)
-        text, _, _ = _model(decoder)._decode_sequence_kv(_Tok(), _request(0.6))
-        assert text == ""
-        # Gated before the full prompt is prefilled.
-        assert decoder.prefills == [[SOT]]
-
-    def test_last_position_no_speech_does_not_gate(self) -> None:
-        # Speech at sot: decoding proceeds to the full prompt.
-        decoder = _FakeKV(sot_logits=SPEECH, last=SPEECH)
-        _model(decoder)._decode_sequence_kv(_Tok(), _request(0.6))
-        assert decoder.prefills == [[SOT], [SOT, LANG]]
-
-    def test_disabled_check_costs_no_extra_prefill(self) -> None:
-        decoder = _FakeKV(sot_logits=SILENT, last=SPEECH)
-        _model(decoder)._decode_sequence_kv(_Tok(), _request(None))
-        assert decoder.prefills == [[SOT, LANG]]
+    def step(
+        self, token: int, pos: int, self_kv: torch.Tensor, cross_kv: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self.steps += 1
+        return SPEECH, self_kv  # greedy picks eot, so decoding ends here
 
 
 class _FakeGraph(_FakeKV):
-    """CUDA-graph decoder, with or without a prefill engine."""
+    """CUDA-graph decoder: ``prime`` prefills and readies the step graph.
 
-    def __init__(
-        self, sot_logits: torch.Tensor, last: torch.Tensor, prefill_engine: bool
-    ) -> None:
+    Every issued step predicts eot, so a prompt whose last logits pick
+    ``WORD`` decodes to the text "0" -- nonempty unless the gate stops it.
+    """
+
+    def __init__(self, sot_logits: torch.Tensor, last: torch.Tensor) -> None:
         super().__init__(sot_logits, last)
-        self.engines = type("E", (), {"prefill": object() if prefill_engine else None})
-        self.first_logits: torch.Tensor | None = None
-        self.began = False
+        self.primed = 0
+        self.issued = 0
+        self.in_flight = 0
 
-    def prefill_by_steps(self, ids: list[int], cross_kv: torch.Tensor) -> Any:
-        self.prefills.append(list(ids))
-        self.first_logits = self.sot_logits
-        return self.last
+    def prime(self, ids: list[int], cross_kv: torch.Tensor) -> PrefillResult:
+        self.primed += 1
+        return self.prefill(ids, cross_kv)
 
-    def begin(self, *args: Any) -> None:
-        self.began = True
+    def pending(self) -> int:
+        return self.in_flight
+
+    def can_step(self) -> bool:
+        return True
+
+    def issue(self) -> None:
+        self.issued += 1
+        self.in_flight += 1
+
+    def collect(self) -> int:
+        self.in_flight -= 1
+        return EOT
 
 
 class TestGraph:
-    @pytest.mark.parametrize("prefill_engine", [True, False])
-    def test_silence_at_sot_is_suppressed(self, prefill_engine: bool) -> None:
-        decoder = _FakeGraph(SILENT, SPEECH, prefill_engine)
-        text, _, _ = _model(decoder)._decode_sequence_kv_graph(_Tok(), _request(0.6))
-        assert text == ""
-        assert not decoder.began
-        if prefill_engine:
-            assert decoder.prefills == [[SOT]]
-
-    def test_speech_at_sot_prefills_the_whole_prompt(self) -> None:
-        decoder = _FakeGraph(SPEECH, SPEECH, prefill_engine=True)
-        _model(decoder)._decode_sequence_kv_graph(_Tok(), _request(0.6))
-        assert decoder.prefills == [[SOT], [SOT, LANG]]
-        assert decoder.began
-
-    def test_disabled_check_costs_no_extra_prefill(self) -> None:
-        decoder = _FakeGraph(SILENT, SPEECH, prefill_engine=True)
-        _model(decoder)._decode_sequence_kv_graph(_Tok(), _request(None))
-        assert decoder.prefills == [[SOT, LANG]]
-
-
-class _FakeSimple:
-    """Single-engine decoder: final-position logits of the given prefix."""
-
-    def __init__(self, sot_logits: torch.Tensor, last: torch.Tensor) -> None:
-        self.sot_logits, self.last = sot_logits, last
-        self.lengths: list[int] = []
-
-    def __call__(self, tokens: torch.Tensor, xa: torch.Tensor) -> torch.Tensor:
-        self.lengths.append(tokens.shape[1])
-        return self.sot_logits if tokens.shape[1] == 1 else self.last
-
-
-class TestSimple:
     def test_silence_at_sot_is_suppressed(self) -> None:
-        decoder = _FakeSimple(sot_logits=SILENT, last=SPEECH)
-        text, _, _ = _model(decoder)._decode_sequence_simple(_Tok(), _request(0.6))
+        decoder = _FakeGraph(SILENT, FIRST_WORD)
+        text, _, _ = _model(decoder)._decode_sequence_kv_graph(
+            cast(Any, _Tok()), _request(0.6)
+        )
         assert text == ""
-        assert decoder.lengths == [1]
+        assert decoder.issued == 0
+        assert decoder.prefills == [[SOT, LANG]]
+        assert decoder.primed == 1
+
+    def test_disabled_gate_decodes_silence(self) -> None:
+        decoder = _FakeGraph(SILENT, FIRST_WORD)
+        text, _, _ = _model(decoder)._decode_sequence_kv_graph(
+            cast(Any, _Tok()), _request(None)
+        )
+        assert text == str(WORD)
+        assert decoder.issued > 0
 
     def test_speech_at_sot_decodes(self) -> None:
-        decoder = _FakeSimple(sot_logits=SPEECH, last=SPEECH)
-        _model(decoder)._decode_sequence_simple(_Tok(), _request(0.6))
-        assert decoder.lengths == [1, 2]
+        decoder = _FakeGraph(SPEECH, FIRST_WORD)
+        text, _, _ = _model(decoder)._decode_sequence_kv_graph(
+            cast(Any, _Tok()), _request(0.6)
+        )
+        assert text == str(WORD)
+        assert decoder.issued > 0
 
-    def test_disabled_check_costs_no_extra_pass(self) -> None:
-        decoder = _FakeSimple(sot_logits=SILENT, last=SPEECH)
-        _model(decoder)._decode_sequence_simple(_Tok(), _request(None))
-        assert decoder.lengths == [2]
+    def test_speech_at_sot_prefills_the_whole_prompt_once(self) -> None:
+        decoder = _FakeGraph(SPEECH, SPEECH)
+        _model(decoder)._decode_sequence_kv_graph(cast(Any, _Tok()), _request(0.6))
+        assert decoder.prefills == [[SOT, LANG]]
+        assert decoder.primed == 1
+
+    def test_disabled_check_costs_no_extra_prefill(self) -> None:
+        decoder = _FakeGraph(SILENT, SPEECH)
+        _model(decoder)._decode_sequence_kv_graph(cast(Any, _Tok()), _request(None))
+        assert decoder.prefills == [[SOT, LANG]]
 
 
 class TestGate:

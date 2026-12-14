@@ -54,7 +54,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--decoder-mode",
         default="kv",
-        choices=["kv", "simple"],
+        choices=["kv"],
         help="Decoder mode of the cached engine to inspect (default: kv)",
     )
     parser.add_argument(
@@ -194,16 +194,12 @@ def main() -> None:
     if args.engine in ("encoder", "both"):
         targets.append(("encoder", checkpoint["audio_encoder_engine"]["engine"]))
     if args.engine in ("decoder", "both"):
-        # "simple" mode is a single decoder engine; "kv" mode is three
-        # (cross-K/V projector, prefill, cached single-token step).
-        if checkpoint.get("decoder_mode") == "simple":
-            decoder_engines = (("decoder", "text_decoder_engine"),)
-        else:
-            decoder_engines = (
-                ("decoder-cross-kv", "cross_kv_engine"),
-                ("decoder-prefill", "prefill_engine"),
-                ("decoder-step", "decoder_step_engine"),
-            )
+        # Three decoder engines: cross-K/V projector, prefill, cached step.
+        decoder_engines = (
+            ("decoder-cross-kv", "cross_kv_engine"),
+            ("decoder-prefill", "prefill_engine"),
+            ("decoder-step", "decoder_step_graph_engine"),
+        )
         for name, key in decoder_engines:
             targets.append((name, checkpoint[key]["engine"]))
 

@@ -201,7 +201,7 @@ docker compose -f docker-compose-github-igpu.yaml up -d  # Jetson iGPU
 | `URI` | `tcp://0.0.0.0:10300` | Address the Wyoming server binds to. |
 | `DATA_DIR` | `/data` | Where weights are downloaded and engines are cached. |
 | `COMPUTE_TYPE` | `float16` | `float32`, `float16` or `int8`. See [Compute types](#compute-types-and-int8). |
-| `DECODER_MODE` | `kv` | `kv` or `simple`. See [Decoder modes](#decoder-modes). |
+| `DECODER_MODE` | `kv` | `kv`. `simple` is deprecated and runs `kv` without the prefill engine. See [Decoder modes](#decoder-modes). |
 | `NO_SPEECH_THRESHOLD` | `0.6` | See [Silence hallucination suppression](#silence-hallucination-suppression). |
 | `SILENCE_THRESHOLD` | `0.005` | RMS floor for skipping near-silent audio; set to `0.0` to disable. Higher values can reject quiet speech. |
 
@@ -252,55 +252,44 @@ regardless.
 ### Decoder modes
 
 Decoding is autoregressive — the text decoder runs once per output token — so
-its implementation drives latency.
+its implementation drives latency. There is one decoder, `kv`: it caches
+self-attention key/values across steps, projects cross-attention K/V once per
+utterance, and replays each step from a CUDA graph.
 
-- **`kv`** (default): caches self-attention key/values across steps and
-  projects cross-attention K/V once per utterance, across three TensorRT
-  engines. Fastest.
-- **`simple`**: a single engine that recomputes the whole token prefix each
-  step. One set of decoder weights rather than three, so it uses less VRAM.
+`DECODER_MODE=simple` (a single engine that recomputed the whole token prefix
+each step) is deprecated. Once `kv` could skip its prefill engine, `simple`
+no longer saved meaningful VRAM. Measured on `base.en`, float16, RTX 3050,
+TensorRT 10 (device memory added by loading the model, warm decode latency of
+one short command):
 
-Measured on `base`, 300 utterances, float16, RTX 3050, TensorRT 10:
+| | `kv` (default) | `kv --no-prefill-engine` | old `simple` |
+|---|---|---|---|
+| VRAM delta | 492 MiB | 372 MiB | 364 MiB |
+| Latency p50 | 16.3 ms | 20.1 ms | 20.5 ms |
 
-| | `kv` (default) | `simple` |
-|---|---|---|
-| WER | 5.37 % | 5.36 % |
-| Latency p95 | 0.124 s | 0.144 s |
-| Latency mean | 0.058 s | 0.068 s |
-| Realtime factor | 128× | 110× |
-| VRAM (nvidia-smi) | 1032 MiB | 834 MiB |
-| Decoder engine(s) | 95.9 MiB (3) | 51.0 MiB (1) |
+`simple` saved 8 MiB (2 %) over `kv --no-prefill-engine` at no speed benefit.
+Setting `DECODER_MODE=simple` now logs a deprecation warning and runs `kv` with
+`--no-prefill-engine`, which is the same trade. Transcripts are unchanged.
 
-`kv` is ~14 % faster; `simple` uses ~200 MiB less VRAM. Both run well over 100×
-realtime, so `simple` is a reasonable trade on tight-VRAM devices.
-
-Engine *scratch* is no longer part of that difference: all of a checkpoint's
-engines share one device-memory pool sized to the largest, since only one runs
-at a time (where TensorRT supports application-managed context memory;
-elsewhere each engine keeps a private pool). What `simple` still saves is the
-duplicated decoder weights, which is what matters on the large family.
-
-Most of WhisperTRT's decode speedup comes from optimizations that apply to
-*both* modes — final-position projection, GPU-side mel, fewer host syncs. The
-KV cache itself is the last ~14 %.
+All of a checkpoint's engines share one device-memory pool sized to the
+largest, since only one runs at a time (where TensorRT supports
+application-managed context memory; elsewhere each engine keeps a private
+pool).
 
 ### CUDA graph replay
 
 With `DECODER_MODE=kv`, the per-token decoder step is captured into a CUDA
 graph and replayed rather than re-launched kernel by kernel. The decode loop is
 host-launch-bound, so this roughly halves per-step time and tightens the p99
-tail. It is on by default; `--no-cuda-graphs` restores the dynamic step engine.
+tail. It is on by default; `--no-cuda-graphs` runs the same engines with
+plain per-step launches.
 
 Two things worth knowing:
 
-- Toggling it selects a different step engine, so each setting builds and
-  caches its own checkpoint.
+- Both settings share one checkpoint, so toggling it never rebuilds.
 - If capture fails on your driver and TensorRT combination, the decoder falls
   back to running the step directly. Transcription stays correct; only the
   launch saving is lost.
-
-It has no effect with `DECODER_MODE=simple`, whose engine changes shape every
-token.
 
 **Trading latency for VRAM.** The prompt-prefill engine carries a second copy
 of every decoder weight. `--no-prefill-engine` skips loading it and primes the
@@ -379,14 +368,15 @@ Both make the server emit an empty transcript, which Home Assistant handles as
 
 Most of the runtime footprint is the fixed CUDA/cuDNN context rather than the
 weights — the TensorRT engines for `base` total only tens of MiB — so model
-choice and decoder mode are the levers that actually move VRAM.
+choice and the prefill engine are the levers that actually move VRAM.
 
 - **`MODEL=tiny.en`** — the smallest English model. Substantially faster and
   leaner than `base.en` at some WER cost. For the short, limited-vocabulary
   utterances Home Assistant sends this is often more than adequate; move up
   only if you see commands mis-heard.
-- **`DECODER_MODE=simple`** — ~200 MiB less VRAM for ~14 % higher latency. See
-  [Decoder modes](#decoder-modes).
+- **`--no-prefill-engine`** — skips the prompt-prefill engine's copy of the
+  decoder weights (120 MiB on `base.en`) for a few ms more latency. See
+  [CUDA graph replay](#cuda-graph-replay).
 - **`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`** — an optional,
   low-risk allocator setting that can reduce reserved-but-unused VRAM from
   fragmentation. The effect on a steady inference workload is modest, but it
@@ -397,8 +387,8 @@ different proposition from `base` and the ratios above do not carry over. Its
 weights dominate, and in `kv` mode the decoder is three engines each carrying
 their own copy of the decoder weights, so resident VRAM lands at several times
 the FP16 weight size — tight next to another GPU tenant on a 16 GB card. If you
-are sharing the GPU with an LLM, `DECODER_MODE=simple` is the one lever that
-removes weight copies rather than merely scratch.
+are sharing the GPU with an LLM, `--no-prefill-engine` is the lever that
+removes a weight copy rather than merely scratch.
 
 ### Build-time workspace
 
@@ -412,7 +402,7 @@ reports that as `Could not find any implementation for node ...`, which reads
 like an unsupported-operation problem — but the graph is fine; there was simply
 not enough memory for the tactic search. The budget is re-clamped against free
 VRAM before each engine, so this should be rare. If you still hit it, try a
-smaller `MODEL`, `DECODER_MODE=simple`, or a lower `--max-workspace-mb`.
+smaller `MODEL` or a lower `--max-workspace-mb`.
 
 ## Development
 
@@ -432,6 +422,11 @@ python script/lint          # ruff + ty
 python script/test          # pytest
 ```
 
+`script/setup` installs `torch2trt` as a copy, not in editable mode, and
+`script/run` skips setup once `torch2trt` imports. After a pull that moves the
+`torch2trt` submodule, run `git submodule update` and then
+`python script/setup --dev` again, or the venv keeps the old torch2trt.
+
 ### Testing and linting
 
 - **[Ruff](https://github.com/astral-sh/ruff)** — linting, formatting and
@@ -446,7 +441,7 @@ locally means a green run on a pull request. All configuration lives in
 
 ### Benchmarking
 
-To compare compute types or decoder modes on real hardware (WER, latency, VRAM,
+To compare compute types on real hardware (WER, latency, VRAM,
 engine sizes). These need a CUDA GPU and the venv from `script/setup`; they
 re-exec themselves into `.venv`, so the system python on the shebang line is
 fine.
@@ -458,15 +453,9 @@ fine.
 ./script/prepare_eval_set --output ./eval
 
 # Compare compute types. Each runs in its own subprocess so VRAM numbers are
-# clean; engines are cached per compute type + decoder mode under --data-dir.
+# clean; engines are cached per compute type under --data-dir.
 ./script/benchmark --model base --compute-type float16 int8 \
     --eval-dir ./eval --data-dir ./local --json results.json
-
-# Compare decoder modes.
-./script/benchmark --model base --compute-type float16 --decoder-mode kv \
-    --eval-dir ./eval --data-dir ./local --json kv.json
-./script/benchmark --model base --compute-type float16 --decoder-mode simple \
-    --eval-dir ./eval --data-dir ./local --json simple.json
 
 # Check which layers actually run INT8. Per-layer precision is only recorded
 # when the engine was built with --detailed-build.

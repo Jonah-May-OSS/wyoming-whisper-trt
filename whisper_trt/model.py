@@ -32,10 +32,18 @@ import importlib.resources
 import inspect
 import logging
 import os
+import pickle
 import re
+import sys
+import tempfile
 import time
 import wave
-from collections.abc import Callable
+import zipfile
+
+if sys.platform != "win32":  # Windows cannot unlink an open file anyway.
+    import fcntl
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -54,16 +62,11 @@ import torch2trt
 
 from .__version__ import __version__
 from ._decoder import (
-    CachedDecoderStep,
     CrossKVProjector,
     DecoderEngines,
     DecodeRequest,
-    GraphCachedDecoderStep,
-    PrefillDecoder,
-    TextDecoderEngine,
-    TextDecoderState,
-    TextDecoderTRT,
-    TextDecoderTRTKV,
+    FusedGraphDecoderStep,
+    FusedPrefillDecoder,
     TextDecoderTRTKVGraph,
 )
 from .cache import get_cache_dir, make_cache_dir
@@ -331,8 +334,8 @@ def _torch2trt_convert(
             "  * Plenty of VRAM free? The workspace is the limit -- RAISE "
             "--max-workspace-mb (small.en's prefill engine, for one, needs "
             "more than the auto-selected budget and builds at 4096).\n"
-            "  * Little VRAM free? The build itself is starved -- free the GPU, "
-            "pick a smaller model, or use --decoder-mode simple.\n"
+            "  * Little VRAM free? The build itself is starved -- free the GPU "
+            "or pick a smaller model.\n"
             "Note the auto-selected budget is re-clamped against free VRAM "
             "before every engine, so a busy GPU silently shrinks it; an "
             "explicit --max-workspace-mb is honoured as given."
@@ -399,6 +402,115 @@ def _reclaim_memory() -> None:
         torch.cuda.empty_cache()
     if _MALLOC_TRIM is not None:
         _MALLOC_TRIM(0)
+
+
+# Suffix of a checkpoint being written. Cache discovery matches names ending in
+# the checkpoint extension only, so these are never mistaken for an engine.
+_TMP_SUFFIX = ".tmp"
+# A temporary checkpoint only exists for the seconds torch.save takes, and its
+# mtime moves while it is written. One untouched for this long belongs to a
+# builder that was killed (OOM, eviction) before its cleanup ran.
+_ABANDONED_TMP_SECONDS = 3600
+
+
+def _lock_tmp(fd: int) -> None:
+    """Hold an exclusive advisory lock on a temporary checkpoint being written.
+
+    The lock lives as long as the writer process holds the file open, however
+    long it stalls, and the kernel drops it when the process dies. That is what
+    tells _reclaim_abandoned_tmp an active writer's file from a dead one's.
+    """
+    if sys.platform != "win32":
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+
+@contextmanager
+def _tmp_creation_guard(
+    directory: str, target_name: str, *, cleanup: bool
+) -> Generator[bool]:
+    """Keep cleanup out while a writer creates and locks its temporary file.
+
+    Writers hold a shared lock on a per-target guard file from before mkstemp
+    until _lock_tmp holds, so no window exists in which a live writer's file is
+    unlocked. Cleanup takes the guard exclusively without waiting and yields
+    False when a writer is mid-creation; it then skips this round, which only
+    delays reclaiming disk space. A writer that cannot take the guard raises
+    OSError rather than create a file cleanup could race. The guard file is
+    never deleted: unlinking a lock file lets two processes lock different
+    inodes. Windows needs no guard (an open file cannot be unlinked there) and
+    always yields True.
+    """
+    if sys.platform == "win32":
+        yield True
+        return
+    try:
+        fd = os.open(
+            os.path.join(directory, f".{target_name}.lock"),
+            os.O_RDWR | os.O_CREAT,
+            0o644,
+        )
+    except OSError:
+        if not cleanup:
+            raise
+        # Cleanup without the guard could race a writer: skip this round.
+        yield False
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB if cleanup else fcntl.LOCK_SH)
+        except OSError:
+            if not cleanup:
+                raise
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
+def _reclaim_abandoned_tmp(directory: str, target_name: str) -> None:
+    """Delete temporary copies of ``target_name`` left by killed builders.
+
+    Each is a partial multi-GB checkpoint that nothing will ever read. A file
+    goes only when it is idle for ``_ABANDONED_TMP_SECONDS`` and no process
+    holds its lock (see _lock_tmp), so a writer that stalls for longer than the
+    age limit keeps its file. The creation guard covers the gap between mkstemp
+    creating a file and its writer locking it. On Windows an open file cannot
+    be unlinked, which protects writers there. Best effort: a failure to list
+    or delete is ignored, since it only costs disk space.
+    """
+    with _tmp_creation_guard(directory, target_name, cleanup=True) as acquired:
+        if acquired:
+            _reclaim_unlocked_tmp(directory, target_name)
+
+
+def _reclaim_unlocked_tmp(directory: str, target_name: str) -> None:
+    prefix = f"{target_name}."
+    cutoff = time.time() - _ABANDONED_TMP_SECONDS
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    for name in names:
+        if not (name.startswith(prefix) and name.endswith(_TMP_SUFFIX)):
+            continue
+        path = os.path.join(directory, name)
+        try:
+            if not os.path.isfile(path) or os.stat(path).st_mtime >= cutoff:
+                continue
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            if sys.platform != "win32":
+                # Held by a live writer: leave it alone.
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.unlink(path)
+            logger.info("Removed abandoned temporary checkpoint %s", path)
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
 
 
 # Directory of bundled mono 16 kHz speech clips used to calibrate INT8
@@ -538,7 +650,7 @@ class WhisperTRT(nn.Module):
         self,
         dims: ModelDimensions,
         encoder: AudioEncoderTRT,
-        decoder: TextDecoderTRTKV | TextDecoderTRTKVGraph | TextDecoderTRT,
+        decoder: TextDecoderTRTKVGraph,
         config: WhisperTRTConfig | None = None,
     ) -> None:
         super().__init__()
@@ -553,10 +665,6 @@ class WhisperTRT(nn.Module):
     def embed_audio(self, mel: Tensor) -> Tensor:
         """Embed mel spectrogram features with the TRT encoder."""
         return self.encoder(mel)
-
-    def logits(self, tokens: torch.Tensor, audio_features: Tensor) -> Tensor:
-        """Return final-position logits for the simple (single-engine) decoder."""
-        return cast(TextDecoderTRT, self.decoder)(tokens, audio_features)
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         """Unused. Use transcribe() (or embed_audio()) instead."""
@@ -652,29 +760,13 @@ class WhisperTRT(nn.Module):
 
         return out_tokens, cur_len, cur_len
 
-    def _prime_cache(self, request: DecodeRequest) -> tuple[Tensor, Tensor, Tensor]:
-        """Prefill the KV cache from the prompt and precompute cross K/V.
-
-        Returns the logits that predict the first generated token, the primed
-        self-attention cache, and the (static) cross-attention cache.
-        """
-        decoder = cast(TextDecoderTRTKV, self.decoder)
-        cross_kv = decoder.compute_cross_kv(request.audio_features)
-        prompt_ids = request.out_tokens[0, : request.prompt_len].tolist()
-        logits, self_kv = decoder.prefill(prompt_ids, cross_kv)
-        return logits, self_kv, cross_kv
-
     def _decode_sequence(
         self,
         tokenizer: Tokenizer,
         request: DecodeRequest,
     ) -> tuple[str, list[str], float]:
-        """Dispatch decoding to the cached or single-engine implementation."""
-        if isinstance(self.decoder, TextDecoderTRTKVGraph):
-            return self._decode_sequence_kv_graph(tokenizer, request)
-        if isinstance(self.decoder, TextDecoderTRTKV):
-            return self._decode_sequence_kv(tokenizer, request)
-        return self._decode_sequence_simple(tokenizer, request)
+        """Decode one request with the KV-cached decoder."""
+        return self._decode_sequence_kv_graph(tokenizer, request)
 
     def _decode_sequence_kv_graph(
         self,
@@ -683,44 +775,43 @@ class WhisperTRT(nn.Module):
     ) -> tuple[str, list[str], float]:
         """Autoregressively decode by replaying a captured CUDA graph.
 
-        Identical token-for-token to ``_decode_sequence_kv``: the prompt is
-        prefilled by the same engine, and generation still stops on the first
-        ``eot``. The difference is that each step is one graph replay against
-        fixed buffers instead of a fresh enqueue, and the predicted token is
-        fed back on the device rather than through the host.
+        The prompt is prefilled by one engine call and generation stops on
+        the first ``eot``. Each step is one graph replay against fixed buffers
+        (or, with CUDA graphs off, one plain enqueue against the same
+        buffers), and the predicted token is fed back on the device rather
+        than through the host.
         """
         chunks: list[str] = []
         decode_start = time.perf_counter()
-        decoder = cast(TextDecoderTRTKVGraph, self.decoder)
+        decoder = self.decoder
 
         cross_kv = decoder.compute_cross_kv(request.audio_features)
         prompt_ids = request.out_tokens[0, : request.prompt_len].tolist()
-        if decoder.engines.prefill is None:
-            # Stepwise prefill leaves the cache primed and the next token on
-            # the device, so there is no begin() to call. It also keeps the
-            # logits at the sot token, which is all the no-speech check needs.
-            logits = decoder.prefill_by_steps(prompt_ids, cross_kv)
-            self_kv = None
-            if self._is_no_speech(
-                tokenizer, decoder.first_logits, request.no_speech_threshold
-            ):
-                return "", [], time.perf_counter() - decode_start
-        else:
-            if self._no_speech_enabled(tokenizer, request.no_speech_threshold):
-                sot_logits, _ = decoder.prefill(prompt_ids[:1], cross_kv)
-                if self._is_no_speech(
-                    tokenizer, sot_logits, request.no_speech_threshold
-                ):
-                    return "", [], time.perf_counter() - decode_start
-            logits, self_kv = decoder.prefill(prompt_ids, cross_kv)
+        # One pass (or one step per prompt token) yields the first token and
+        # the logits at sot, where the no-speech check reads.
+        primed = decoder.prime(prompt_ids, cross_kv)
+        if self._is_no_speech(
+            tokenizer, primed.sot_logits, request.no_speech_threshold
+        ):
+            return "", [], time.perf_counter() - decode_start
+        next_token_id = primed.next_token
 
-        next_token_id = int(logits.argmax(dim=-1)[0, -1].item())
-        if self_kv is not None:
-            decoder.begin(cross_kv, self_kv, request.prompt_len, next_token_id)
-
+        # Pipelined: the step that predicts the next token is queued before
+        # the host reads the current one, so the GPU never idles while Python
+        # does the per-token bookkeeping. The token after an eot is computed
+        # and discarded (one ~0.7 ms step the GPU runs after the reply is
+        # already on its way); the tokens kept are exactly the synchronous
+        # loop's, since each step still feeds on the device-side argmax.
         last_token_id = -1
         while request.cur_len < request.max_len:
             last_token_id = next_token_id
+            if (
+                last_token_id != tokenizer.eot
+                and decoder.pending() == 0
+                and request.cur_len + 1 < request.max_len
+                and decoder.can_step()
+            ):
+                decoder.issue()
             request.out_tokens[0, request.cur_len] = last_token_id
             request.cur_len += 1
 
@@ -730,115 +821,17 @@ class WhisperTRT(nn.Module):
 
             if last_token_id == tokenizer.eot or request.cur_len >= request.max_len:
                 break
-            if not decoder.can_step():
-                # Cache capacity is n_text_ctx, the same ceiling the dynamic
-                # decoder's engine has, so this is unreachable in practice.
+            if decoder.pending() == 0:
+                # Nothing was issued because the cache is full. Capacity is
+                # n_text_ctx, the same ceiling the dynamic decoder's engine
+                # has, so this is unreachable in practice.
                 logger.warning("KV cache capacity reached; stopping decode early.")
                 break
 
-            next_token_id = decoder.step()
-
-        end_index = request.cur_len
-        if last_token_id == tokenizer.eot:
-            end_index = request.cur_len - 1
-
-        final_text = self._decode_tokens(
-            tokenizer, request.out_tokens[:, request.prompt_len : end_index]
-        )
-        return final_text, chunks, time.perf_counter() - decode_start
-
-    def _decode_sequence_simple(
-        self,
-        tokenizer: Tokenizer,
-        request: DecodeRequest,
-    ) -> tuple[str, list[str], float]:
-        """Autoregressively decode by recomputing the whole prefix each step.
-
-        The single-engine decoder has no KV cache, so every step re-runs the
-        full token prefix through one engine. Slower (O(prefix^2)) but uses
-        one engine context instead of three.
-        """
-        chunks: list[str] = []
-        decode_start = time.perf_counter()
-
-        if self._no_speech_enabled(tokenizer, request.no_speech_threshold):
-            # The engine returns the final position only; a one-token prefix
-            # (just sot) puts the sot position last.
-            sot_logits = self.logits(request.out_tokens[:, :1], request.audio_features)
-            if self._is_no_speech(tokenizer, sot_logits, request.no_speech_threshold):
-                return "", [], time.perf_counter() - decode_start
-
-        last_token_id = -1
-        for _ in range(request.cur_len, request.max_len):
-            token_logits = self.logits(
-                request.out_tokens[:, : request.cur_len],
-                request.audio_features,
-            )
-            # One GPU->CPU sync per token; reuse the int for the buffer write
-            # and the stop check rather than reading the tensor back twice.
-            last_token_id = int(token_logits.argmax(dim=-1)[0, -1].item())
-            request.out_tokens[0, request.cur_len] = last_token_id
-            request.cur_len += 1
-
-            if request.stream:
-                interim = request.out_tokens[:, request.prompt_len : request.cur_len]
-                chunks.append(self._decode_tokens(tokenizer, interim))
-
-            if last_token_id == tokenizer.eot:
-                break
-
-        end_index = request.cur_len
-        if last_token_id == tokenizer.eot:
-            end_index = request.cur_len - 1
-
-        final_text = self._decode_tokens(
-            tokenizer, request.out_tokens[:, request.prompt_len : end_index]
-        )
-        return final_text, chunks, time.perf_counter() - decode_start
-
-    def _decode_sequence_kv(
-        self,
-        tokenizer: Tokenizer,
-        request: DecodeRequest,
-    ) -> tuple[str, list[str], float]:
-        """Autoregressively decode with a self-attention KV cache.
-
-        The prompt is replayed one token at a time to prime the cache, after
-        which each generated token is fed back as a single-token step. The
-        decoder reuses the precomputed cross-attention K/V throughout, so no
-        prefix or encoder projection is recomputed per token.
-        """
-        chunks: list[str] = []
-        decode_start = time.perf_counter()
-        decoder = cast(TextDecoderTRTKV, self.decoder)
-        if self._no_speech_enabled(tokenizer, request.no_speech_threshold):
-            cross_kv = decoder.compute_cross_kv(request.audio_features)
-            sot_logits, _ = decoder.prefill([tokenizer.sot], cross_kv)
-            if self._is_no_speech(tokenizer, sot_logits, request.no_speech_threshold):
-                return "", [], time.perf_counter() - decode_start
-            prompt_ids = request.out_tokens[0, : request.prompt_len].tolist()
-            logits, self_kv = decoder.prefill(prompt_ids, cross_kv)
-        else:
-            logits, self_kv, cross_kv = self._prime_cache(request)
-
-        last_token_id = -1
-        while request.cur_len < request.max_len:
-            last_token_id = int(logits.argmax(dim=-1)[0, -1].item())
-            request.out_tokens[0, request.cur_len] = last_token_id
-            request.cur_len += 1
-
-            if request.stream:
-                interim = request.out_tokens[:, request.prompt_len : request.cur_len]
-                chunks.append(self._decode_tokens(tokenizer, interim))
-
-            if last_token_id == tokenizer.eot or request.cur_len >= request.max_len:
-                break
-
-            # Feed the just-generated token (at index cur_len - 1) to predict
-            # the next one.
-            logits, self_kv = decoder.step(
-                last_token_id, request.cur_len - 1, self_kv, cross_kv
-            )
+            # Look one step ahead before waiting on this one.
+            if request.cur_len + 1 < request.max_len and decoder.can_step():
+                decoder.issue()
+            next_token_id = decoder.collect()
 
         end_index = request.cur_len
         if last_token_id == tokenizer.eot:
@@ -1137,19 +1130,19 @@ class WhisperTRTBuilder:
     model: str
     fp16_mode: bool = False
     quant_mode: str = "float32"  # Options: "float32", "float16", "int8"
-    decoder_mode: str = "kv"  # Options: "kv" (3 engines, fast), "simple" (1, lean)
+    # "kv" is the only decoder. "simple" (the single full-recompute engine) was
+    # retired in T5 and is accepted as an alias of "kv": measured on base.en,
+    # it saved 8 MiB over "kv" without the prefill engine and was ~30 % slower.
+    decoder_mode: str = "kv"
     # Replay the per-token decoder step from a captured CUDA graph. On by
     # default because the decode loop is host-launch-bound at every model size
     # -- issuing the step costs about as much wall time as running it (measured
     # 2.951 ms of a 2.960 ms step on small.en) -- and graph replay reissues the
     # same launches for a few microseconds.
     #
-    # This selects a *different step engine*: fixed-capacity cache instead of a
-    # dynamic one (see build_decoder_step_graph_engine), which is why it feeds
-    # into the engine-schema tag rather than being a pure runtime switch. Turn
-    # it off with --no-cuda-graphs to get the dynamic step engine back.
-    # Ignored by decoder_mode "simple", whose engine re-runs the whole prefix
-    # and therefore changes shape every token.
+    # A pure load-time switch: the fixed-capacity engines are the same either
+    # way, and with it off (--no-cuda-graphs) each step is enqueued directly
+    # instead of replayed.
     cuda_graphs: bool = True
     # Whether the CUDA-graph decoder loads the prompt-prefill engine. On by
     # default. That engine holds a second copy of every decoder weight
@@ -1160,7 +1153,7 @@ class WhisperTRTBuilder:
     # small.en per request on an RTX 4070 Ti). Turn it off
     # (--no-prefill-engine) only when VRAM matters more than latency. The
     # engine is still built and kept in the checkpoint, so this is a pure
-    # load-time switch. The non-graph "kv" decoder always loads it.
+    # load-time switch.
     load_prefill_engine: bool = True
     # Per-engine TensorRT *build-time* scratch budget. This is a ceiling on the
     # workspace a layer may use during tactic search, not a runtime allocation
@@ -1180,17 +1173,15 @@ class WhisperTRTBuilder:
 
     @classmethod
     def effective_decoder_mode(cls) -> str:
-        """Resolve the user-facing settings to the mode that names the engines.
+        """Resolve the user-facing mode to the mode that names the engines.
 
-        ``decoder_mode`` is what the user asks for ("kv" or "simple");
-        ``cuda_graphs`` then picks which *step engine* a "kv" build uses. The
-        result is what keys the engine-schema tag and therefore the cache
-        filename, so the graph and non-graph step engines can never be loaded
-        into each other's runtime decoder.
+        ``decoder_mode`` is what the user asks for ("kv", or the retired
+        alias "simple"). Both run the fixed-capacity "kv_graph" engines, with
+        or without CUDA graphs, so ``cuda_graphs`` no longer affects the
+        result.
+        The result keys the engine-schema tag and therefore the cache filename.
         """
-        if cls.decoder_mode == "kv" and cls.cuda_graphs:
-            return "kv_graph"
-        return cls.decoder_mode
+        return _canonical_decoder_mode(cls.decoder_mode)
 
     @classmethod
     def _effective_workspace(cls) -> int:
@@ -1297,102 +1288,39 @@ class WhisperTRTBuilder:
     @classmethod
     @torch.no_grad()
     def build_prefill_engine(cls) -> Any:
-        """Build the prompt-prefill engine (full masked pass over the prompt).
+        """Build the prompt-prefill engine: token ids in, first token out.
 
-        The prompt length (axis 1 of ``x``, both axes of ``mask``, axis 3 of
-        the emitted cache) is dynamic from 1 to ``n_text_ctx``.
+        Runs :class:`FusedPrefillDecoder`. The prompt length (axis 1 of
+        ``tokens``, axis 3 of the emitted cache) is dynamic from 1 to
+        ``n_text_ctx``.
         """
         dims = cls._load_model_once()
         model_inst = load_model(cls.model).cuda().eval()
-        module = PrefillDecoder(model_inst.decoder.blocks, dims.n_text_head)
+        n_text_ctx = dims.n_text_ctx
+        module = FusedPrefillDecoder(
+            model_inst.decoder, dims.n_text_head, n_text_ctx
+        ).cuda()
 
         n_layers = dims.n_text_layer
         n_state = dims.n_text_state
         n_audio_ctx = dims.n_audio_ctx
-        n_text_ctx = dims.n_text_ctx
         opt_len = max(2, min(8, n_text_ctx // 16))
 
-        x = torch.randn(1, opt_len, n_state).cuda()
-        cross_kv = torch.randn(2, n_layers, 1, n_audio_ctx, n_state).cuda()
-        mask = torch.zeros(opt_len, opt_len).cuda()
-
-        _reclaim_memory()
-        with disable_sdpa():
-            return _torch2trt_convert(
-                module,
-                [x, cross_kv, mask],
-                use_onnx=True,
-                int8_mode=False,
-                min_shapes=[
-                    (1, 1, n_state),
-                    (2, n_layers, 1, n_audio_ctx, n_state),
-                    (1, 1),
-                ],
-                opt_shapes=[
-                    (1, opt_len, n_state),
-                    (2, n_layers, 1, n_audio_ctx, n_state),
-                    (opt_len, opt_len),
-                ],
-                max_shapes=[
-                    (1, n_text_ctx, n_state),
-                    (2, n_layers, 1, n_audio_ctx, n_state),
-                    (n_text_ctx, n_text_ctx),
-                ],
-                input_names=["x", "cross_kv", "mask"],
-                output_names=["last_hidden", "self_kv"],
-                max_workspace_size=cls._effective_workspace(),
-                fp16_mode=cls._decoder_fp16(),
-                log_level=_trt_log_level(cls.verbose),
-            )
-
-    @classmethod
-    @torch.no_grad()
-    def build_decoder_step_engine(cls) -> Any:
-        """Build the single-token KV-cached decoder-step engine.
-
-        The self-attention cache length (axis 3 of ``self_kv``) is dynamic. It
-        starts at the prompt length (>= 1; the prefill engine seeds it, so the
-        step engine never sees an empty cache — TensorRT cannot bind a
-        zero-length input) and grows to ``n_text_ctx``.
-        """
-        dims = cls._load_model_once()
-        model_inst = load_model(cls.model).cuda().eval()
-        module = CachedDecoderStep(model_inst.decoder.blocks, dims.n_text_head)
-
-        n_layers = dims.n_text_layer
-        n_state = dims.n_text_state
-        n_audio_ctx = dims.n_audio_ctx
-        n_text_ctx = dims.n_text_ctx
-        opt_past = max(1, n_text_ctx // 16)
-
-        x = torch.randn(1, 1, n_state).cuda()
-        self_kv = torch.randn(2, n_layers, 1, opt_past, n_state).cuda()
+        tokens = torch.zeros(1, opt_len, dtype=torch.long).cuda()
         cross_kv = torch.randn(2, n_layers, 1, n_audio_ctx, n_state).cuda()
 
         _reclaim_memory()
         with disable_sdpa():
             return _torch2trt_convert(
                 module,
-                [x, self_kv, cross_kv],
+                [tokens, cross_kv],
                 use_onnx=True,
                 int8_mode=False,
-                min_shapes=[
-                    (1, 1, n_state),
-                    (2, n_layers, 1, 1, n_state),
-                    (2, n_layers, 1, n_audio_ctx, n_state),
-                ],
-                opt_shapes=[
-                    (1, 1, n_state),
-                    (2, n_layers, 1, opt_past, n_state),
-                    (2, n_layers, 1, n_audio_ctx, n_state),
-                ],
-                max_shapes=[
-                    (1, 1, n_state),
-                    (2, n_layers, 1, n_text_ctx, n_state),
-                    (2, n_layers, 1, n_audio_ctx, n_state),
-                ],
-                input_names=["x", "self_kv", "cross_kv"],
-                output_names=["hidden", "new_self_kv"],
+                min_shapes=[(1, 1), (2, n_layers, 1, n_audio_ctx, n_state)],
+                opt_shapes=[(1, opt_len), (2, n_layers, 1, n_audio_ctx, n_state)],
+                max_shapes=[(1, n_text_ctx), (2, n_layers, 1, n_audio_ctx, n_state)],
+                input_names=["tokens", "cross_kv"],
+                output_names=["next_token", "self_kv", "logits", "sot_logits"],
                 max_workspace_size=cls._effective_workspace(),
                 fp16_mode=cls._decoder_fp16(),
                 log_level=_trt_log_level(cls.verbose),
@@ -1403,8 +1331,7 @@ class WhisperTRTBuilder:
     def build_decoder_step_graph_engine(cls) -> Any:
         """Build the fixed-capacity, CUDA-graph-friendly decoder-step engine.
 
-        Unlike ``build_decoder_step_engine`` this declares no dynamic axis at
-        all: the self-attention cache always arrives at its full capacity
+        It declares no dynamic axis at all: the self-attention cache always arrives at its full capacity
         (``n_text_ctx``) with the unwritten tail masked off, and only the new
         token's K/V comes back. Constant shapes are what make the step
         capturable -- a CUDA graph records shapes and addresses, so a cache
@@ -1412,82 +1339,38 @@ class WhisperTRTBuilder:
 
         A single optimization profile with min == opt == max also lets
         TensorRT specialise tactics for the one shape it will ever see.
+
+        The engine runs the whole step, token id to next token id (see
+        :class:`FusedGraphDecoderStep`), so the replayed graph around it is
+        only the engine, the cache scatter and the position/token update.
         """
         dims = cls._load_model_once()
         model_inst = load_model(cls.model).cuda().eval()
-        module = GraphCachedDecoderStep(model_inst.decoder.blocks, dims.n_text_head)
+        capacity = dims.n_text_ctx
+        module = FusedGraphDecoderStep(
+            model_inst.decoder, dims.n_text_head, capacity
+        ).cuda()
 
         n_layers = dims.n_text_layer
         n_state = dims.n_text_state
         n_audio_ctx = dims.n_audio_ctx
-        capacity = dims.n_text_ctx
 
-        x = torch.randn(1, 1, n_state).cuda()
+        # Any in-range token and position will do; the position only decides
+        # which cache slots the derived mask leaves live.
+        token = torch.zeros(1, 1, dtype=torch.long).cuda()
+        pos = torch.tensor([3], dtype=torch.long).cuda()
         self_kv = torch.randn(2, n_layers, 1, capacity, n_state).cuda()
         cross_kv = torch.randn(2, n_layers, 1, n_audio_ctx, n_state).cuda()
-        # Zeros, not randn: the mask is additive and -inf entries would make the
-        # traced softmax produce NaNs during ONNX export's shape inference.
-        mask = torch.zeros(1, capacity + 1).cuda()
 
         _reclaim_memory()
         with disable_sdpa():
             return _torch2trt_convert(
                 module,
-                [x, self_kv, cross_kv, mask],
+                [token, pos, self_kv, cross_kv],
                 use_onnx=True,
                 int8_mode=False,
-                input_names=["x", "self_kv", "cross_kv", "mask"],
-                output_names=["hidden", "new_self_kv"],
-                max_workspace_size=cls._effective_workspace(),
-                fp16_mode=cls._decoder_fp16(),
-                log_level=_trt_log_level(cls.verbose),
-            )
-
-    @classmethod
-    @torch.no_grad()
-    def build_text_decoder_engine(cls) -> Any:
-        """Build the single-engine ("simple") text decoder.
-
-        One engine for the whole decoder forward; the prefix is recomputed
-        each step (no KV cache). This is the low-VRAM alternative selected by
-        ``decoder_mode == "simple"`` — one engine context instead of the
-        three the cached decoder needs.
-        """
-        dims = cls._load_model_once()
-        model_inst = load_model(cls.model).cuda().eval()
-        decoder_blocks_module = TextDecoderEngine(model_inst.decoder.blocks)
-        x = torch.randn(1, 1, dims.n_text_state).cuda()
-        xa = torch.randn(1, dims.n_audio_ctx, dims.n_audio_state).cuda()
-        mask = torch.randn(dims.n_text_ctx, dims.n_text_ctx).cuda()
-        # Whisper's SDPA path computes is_causal as `mask is not None and
-        # n_ctx > 1`; under the ONNX trace n_ctx is symbolic, so that
-        # expression is a Tensor and SDPA rejects it (is_causal must be a
-        # bool). Convert via whisper's manual-attention path instead — it is
-        # mathematically identical and applies the mask explicitly.
-        _reclaim_memory()
-        with disable_sdpa():
-            return _torch2trt_convert(
-                decoder_blocks_module,
-                [x, xa, mask],
-                use_onnx=True,
-                int8_mode=False,
-                min_shapes=[
-                    (1, 1, dims.n_text_state),
-                    (1, 1, dims.n_audio_state),
-                    (dims.n_text_ctx, dims.n_text_ctx),
-                ],
-                opt_shapes=[
-                    (1, 1, dims.n_text_state),
-                    (1, dims.n_audio_ctx, dims.n_audio_state),
-                    (dims.n_text_ctx, dims.n_text_ctx),
-                ],
-                max_shapes=[
-                    (1, dims.n_text_ctx, dims.n_text_state),
-                    (1, dims.n_audio_ctx, dims.n_audio_state),
-                    (dims.n_text_ctx, dims.n_text_ctx),
-                ],
-                input_names=["x", "xa", "mask"],
-                output_names=["output"],
+                input_names=["token", "pos", "self_kv", "cross_kv"],
+                output_names=["next_token", "new_self_kv", "logits"],
                 max_workspace_size=cls._effective_workspace(),
                 fp16_mode=cls._decoder_fp16(),
                 log_level=_trt_log_level(cls.verbose),
@@ -1573,24 +1456,6 @@ class WhisperTRTBuilder:
 
     @classmethod
     @torch.no_grad()
-    def get_text_decoder_extra_state(cls, model_inst: Any = None) -> dict[str, Any]:
-        """Return non-engine text-decoder state needed at runtime.
-
-        Pass an already-loaded (CPU) model to reuse it; otherwise one is loaded.
-        Only small params/buffers are read out for the checkpoint (re-homed to
-        CUDA at load time), so the model stays on CPU.
-        """
-        if model_inst is None:
-            model_inst = load_model(cls.model)
-        return {
-            "token_embedding": model_inst.decoder.token_embedding.state_dict(),
-            "positional_embedding": model_inst.decoder.positional_embedding,
-            "ln": model_inst.decoder.ln.state_dict(),
-            "mask": model_inst.decoder.mask,
-        }
-
-    @classmethod
-    @torch.no_grad()
     def get_audio_encoder_extra_state(cls, model_inst: Any = None) -> dict[str, Any]:
         """Return non-engine audio-encoder state needed at runtime.
 
@@ -1603,25 +1468,13 @@ class WhisperTRTBuilder:
     @classmethod
     @torch.no_grad()
     def _build_decoder_engines(cls) -> dict[str, Any]:
-        """Build the decoder engine(s) for the active decoder mode.
-
-        "kv"/"kv_graph" yield the three cached-decode engines (differing only
-        in the step engine); "simple" yields the one full-recompute engine. The
-        runtime decoder is reconstructed from whichever keys are present (the
-        checkpoint records the mode).
-        """
+        """Build the three cached-decode engines ("kv_graph")."""
         mode = cls.effective_decoder_mode()
         if mode not in _ENGINE_SCHEMA:
             raise RuntimeError(
                 f"Unknown decoder_mode '{mode}'. "
                 f"Valid options: {list(_ENGINE_SCHEMA.keys())}"
             )
-        if mode == "simple":
-            engines = {
-                "text_decoder_engine": cls.build_text_decoder_engine().state_dict()
-            }
-            _reclaim_memory()
-            return engines
         # Build sequentially, reclaiming each engine's host-side build buffers
         # (ONNX protobuf, TRT parser/builder) before the next load_model, so a
         # finished engine's memory doesn't overlap the next engine's
@@ -1630,16 +1483,9 @@ class WhisperTRTBuilder:
         _reclaim_memory()
         engines["prefill_engine"] = cls.build_prefill_engine().state_dict()
         _reclaim_memory()
-        if mode == "kv_graph":
-            # Same cross-K/V and prefill engines as "kv"; only the per-token
-            # step differs (fixed capacity, so it can be graph-captured).
-            engines["decoder_step_graph_engine"] = (
-                cls.build_decoder_step_graph_engine().state_dict()
-            )
-        else:
-            engines["decoder_step_engine"] = (
-                cls.build_decoder_step_engine().state_dict()
-            )
+        engines["decoder_step_graph_engine"] = (
+            cls.build_decoder_step_graph_engine().state_dict()
+        )
         _reclaim_memory()
         return engines
 
@@ -1662,7 +1508,6 @@ class WhisperTRTBuilder:
             "whisper_trt_version": __version__,
             "dims": asdict(base.dims),
             "decoder_mode": cls.effective_decoder_mode(),
-            "text_decoder_extra_state": cls.get_text_decoder_extra_state(base),
             "audio_encoder_extra_state": cls.get_audio_encoder_extra_state(base),
         }
         del base
@@ -1672,7 +1517,36 @@ class WhisperTRTBuilder:
             cls.build_audio_encoder_engine().state_dict()
         )
         _reclaim_memory()
-        torch.save(checkpoint, output_path)
+        # Write beside the target and rename into place, so a build killed
+        # mid-write (OOM, pod eviction) never leaves a truncated checkpoint at
+        # the cache path for the next start to trip over. mkstemp creates the
+        # file exclusively, so two builders sharing a cache dir (even ones in
+        # separate PID namespaces) never write through the same file.
+        out_dir, out_name = os.path.split(os.path.abspath(output_path))
+        _reclaim_abandoned_tmp(out_dir, out_name)
+        # The guard keeps cleanup out until this file is locked, and the lock
+        # holds until it is published, so cleanup by another builder can never
+        # take it however long the writer stalls.
+        with _tmp_creation_guard(out_dir, out_name, cleanup=False):
+            fd, tmp_path = tempfile.mkstemp(
+                dir=out_dir, prefix=f"{out_name}.", suffix=_TMP_SUFFIX
+            )
+            try:
+                _lock_tmp(fd)
+            except BaseException:
+                try:
+                    os.close(fd)
+                finally:
+                    Path(tmp_path).unlink(missing_ok=True)
+                raise
+        try:
+            with os.fdopen(fd, "wb") as f:
+                torch.save(checkpoint, f)
+                f.flush()
+                os.fsync(f.fileno())
+                os.replace(tmp_path, output_path)
+        finally:
+            Path(tmp_path).unlink(missing_ok=True)
 
     @classmethod
     def get_tokenizer(cls) -> Tokenizer:
@@ -1704,89 +1578,45 @@ class WhisperTRTBuilder:
         )
 
     @classmethod
-    def _load_text_decoder_state(
-        cls,
-        checkpoint: dict[str, Any],
-        dims: ModelDimensions,
-    ) -> TextDecoderState:
-        """Reconstruct the shared (non-engine) decoder state from a checkpoint."""
-        text_state = checkpoint["text_decoder_extra_state"]
-        token_embedding = nn.Embedding(dims.n_vocab, dims.n_text_state)
-        token_embedding.load_state_dict(text_state["token_embedding"])
-        if cls._decoder_fp16():
-            # This table is the largest thing torch itself keeps resident: the
-            # multilingual vocab makes it n_vocab x n_text_state, which is
-            # ~265 MiB in FP32 for the large family. It is tied weights — used
-            # both for the input lookup and for the output logits projection —
-            # and the decoder engines it feeds are FP16 either way, so keeping a
-            # FP32 master copy buys nothing but VRAM. The consumers in
-            # ``_decoder`` cast the hidden state to the weight dtype, so this is
-            # dtype-safe in both modes; logits are still returned as FP32.
-            token_embedding = token_embedding.half()
-        positional_embedding = nn.Parameter(text_state["positional_embedding"]).cuda()
-        ln_layer = LayerNorm(dims.n_text_state)
-        ln_layer.load_state_dict(text_state["ln"])
-        mask = text_state["mask"]
-        if not mask.is_cuda:
-            mask = mask.cuda()
-        return TextDecoderState(
-            token_embedding=token_embedding,
-            positional_embedding=positional_embedding,
-            ln=ln_layer,
-            mask=mask,
-        )
-
-    @classmethod
     def _load_text_decoder(
         cls,
         checkpoint: dict[str, Any],
         dims: ModelDimensions,
         device_memory: Any = None,
-    ) -> TextDecoderTRTKV | TextDecoderTRTKVGraph | TextDecoderTRT:
-        """Construct the runtime text decoder matching the checkpoint's mode."""
-        state = cls._load_text_decoder_state(checkpoint, dims)
-        if checkpoint.get("decoder_mode") == "simple":
-            engine = _load_engine_module(
-                checkpoint, "text_decoder_engine", "text_decoder", device_memory
+    ) -> TextDecoderTRTKVGraph:
+        """Construct the runtime text decoder from a "kv_graph" checkpoint."""
+        mode = checkpoint.get("decoder_mode")
+        if mode != "kv_graph":
+            # Older "kv" (dynamic-shape step) and "simple" (full-recompute)
+            # checkpoints carry engines no runtime decoder reads any more.
+            # Their cache filenames (kv5, simple1) are no longer generated, so
+            # this only fires for an explicit path.
+            raise RuntimeError(
+                f"Checkpoint decoder_mode {mode!r} is no longer supported; "
+                "delete the file and let it rebuild."
             )
-            return TextDecoderTRT(engine, state)
-
         cross_kv_engine = _load_engine_module(
             checkpoint, "cross_kv_engine", "cross_kv", device_memory
         )
-        is_graph = checkpoint.get("decoder_mode") == "kv_graph"
         prefill_engine = None
-        if not is_graph or cls.load_prefill_engine:
+        if cls.load_prefill_engine:
             prefill_engine = _load_engine_module(
                 checkpoint, "prefill_engine", "prefill", device_memory
             )
-        if is_graph:
-            graph_step_engine = _load_engine_module(
-                checkpoint,
-                "decoder_step_graph_engine",
-                "decoder_step_graph",
-                device_memory,
-            )
-            return TextDecoderTRTKVGraph(
-                DecoderEngines(
-                    cross_kv=cross_kv_engine,
-                    prefill=prefill_engine,
-                    step=graph_step_engine,
-                ),
-                state,
-                dims,
-            )
-        step_engine = _load_engine_module(
-            checkpoint, "decoder_step_engine", "decoder_step", device_memory
+        graph_step_engine = _load_engine_module(
+            checkpoint,
+            "decoder_step_graph_engine",
+            "decoder_step_graph",
+            device_memory,
         )
-        return TextDecoderTRTKV(
+        return TextDecoderTRTKVGraph(
             DecoderEngines(
                 cross_kv=cross_kv_engine,
                 prefill=prefill_engine,
-                step=step_engine,
+                step=graph_step_engine,
             ),
-            state,
             dims,
+            use_graph=cls.cuda_graphs,
         )
 
     @classmethod
@@ -1802,8 +1632,26 @@ class WhisperTRTBuilder:
         # unrestricted unpickling would execute whatever it carries. Everything
         # these hold survives the restricted unpickler -- tensors, dicts,
         # OrderedDicts, primitives, and the bytearray TensorRT plans.
-        checkpoint = torch.load(trt_model_path, map_location="cpu", weights_only=True)
-        dims = ModelDimensions(**checkpoint["dims"])
+        try:
+            checkpoint = torch.load(
+                trt_model_path, map_location="cpu", weights_only=True
+            )
+            dims = ModelDimensions(**checkpoint["dims"])
+        except (
+            RuntimeError,
+            EOFError,
+            KeyError,
+            TypeError,
+            pickle.UnpicklingError,
+            zipfile.BadZipFile,
+        ) as err:
+            # A truncated or foreign file is as dead as a plan for another GPU:
+            # route it to load_trt_model's discard-and-rebuild path. OSError
+            # (permissions, a missing mount) is deliberately not caught -- the
+            # file may be fine, so it must not be deleted.
+            raise IncompatibleEngineError(
+                f"Unreadable TRT checkpoint at {trt_model_path}: {err}"
+            ) from err
         # One scratch pool for every engine in this checkpoint. The pool is
         # referenced by each TRTModule, so it stays alive as long as the
         # contexts that point into it — it must not outlive them or be dropped
@@ -1942,10 +1790,27 @@ MODEL_BUILDERS = {
 # Per-decoder-mode on-disk engine layout tag. Bump a value when that mode's
 # serialized layout changes so stale checkpoints are rebuilt rather than
 # mis-loaded; the two modes also get distinct tags so their caches never
-# collide. "kv4" = the three-engine KV-cached decoder (cross_kv + prefill +
-# step); "simple1" = the single full-recompute decoder engine. Pre-schema
+# collide. "kv5" was the three-engine KV-cached decoder with a dynamic-shape
+# step and "simple1" the single full-recompute engine (both retired in T5:
+# "kv" and "simple" now run the kvgraph engines); "kvgraph3" =
+# the fixed-capacity CUDA-graph step engine taking a token id and returning the
+# next one (kvgraph1 took and returned hidden states). kv5/kvgraph3 replaced
+# kv4/kvgraph2 when the prefill engine switched from hidden states to token
+# ids in, first token and sot logits out. kvgraph4 replaced kvgraph3 when the
+# graph checkpoint stopped carrying the torch embedding/LN tables
+# (``text_decoder_extra_state``), which its engines never read. Pre-schema
 # engines used no tag, so those files remain on disk untouched.
-_ENGINE_SCHEMA = {"kv": "kv4", "simple": "simple1", "kv_graph": "kvgraph1"}
+_ENGINE_SCHEMA = {"kv_graph": "kvgraph4"}
+
+
+def _canonical_decoder_mode(mode: str) -> str:
+    """Map a user-facing decoder mode to the engine mode that names its files.
+
+    "kv" runs the "kv_graph" engines whether or not CUDA graphs are on.
+    "simple" is the retired single-engine decoder, kept as an alias so old
+    configs still start (the CLI also turns the prefill engine off for it).
+    """
+    return "kv_graph" if mode in ("kv", "simple") else mode
 
 
 def get_model_filename(
@@ -1957,8 +1822,8 @@ def get_model_filename(
     """
     Returns the compute-type- and decoder-mode-aware cached engine filename.
 
-    Each distinct compute type (float32, float16, int8), decoder mode (kv,
-    simple), workspace budget, and GPU architecture produces a separate cached
+    Each distinct compute type (float32, float16, int8), decoder engine
+    schema, workspace budget, and GPU architecture produces a separate cached
     engine file, preventing silent reuse of an engine built under different
     settings. The engine-schema tag additionally invalidates caches whose
     serialized layout no longer matches the loader, the ``sm<cc>`` tag keeps
@@ -1971,16 +1836,16 @@ def get_model_filename(
     Args:
         name (str): The model name (e.g. "tiny", "base.en").
         quant_mode (str): The quantization mode ("float32", "float16", or "int8").
-        decoder_mode (str | None): "kv", "kv_graph" or "simple"; defaults to
-            the builder's resolved mode (``effective_decoder_mode``, which folds
-            in the ``cuda_graphs`` setting).
+        decoder_mode (str | None): "kv_graph", or its aliases "kv" and the
+            retired "simple"; defaults to the builder's resolved mode
+            (``effective_decoder_mode``).
         max_workspace_mb (int | None): Per-engine TensorRT workspace budget in MiB;
             defaults to the builder's current ``max_workspace_size`` converted to MiB.
 
     Returns:
         str: Filename with the quant mode, schema, workspace, GPU architecture,
             and TensorRT version embedded
-            (e.g. "tiny_trt_float16_kv4_ws1024_sm89_trt11_2_1_2.pth").
+            (e.g. "tiny_trt_float16_kvgraph4_ws1024_sm89_trt11_2_1_2.pth").
 
     Raises:
         RuntimeError: If ``name`` is not a recognised model name or if
@@ -1988,7 +1853,9 @@ def get_model_filename(
     """
     if name not in MODEL_FILENAMES:
         raise RuntimeError(f"Model '{name}' is not supported by WhisperTRT.")
-    mode = decoder_mode or WhisperTRTBuilder.effective_decoder_mode()
+    mode = _canonical_decoder_mode(
+        decoder_mode or WhisperTRTBuilder.effective_decoder_mode()
+    )
     if mode not in _ENGINE_SCHEMA:
         raise RuntimeError(
             f"Unknown decoder_mode '{mode}'. Valid options: {list(_ENGINE_SCHEMA.keys())}"
@@ -2007,14 +1874,123 @@ def get_model_filename(
     )
 
 
+def find_cached_workspaces_mb(
+    directory: str | os.PathLike[str],
+    name: str,
+    quant_mode: str,
+    decoder_mode: str | None = None,
+) -> list[int]:
+    """Return the workspaces of every engine cached for this configuration.
+
+    Largest first, the order to try them in (see find_cached_workspace_mb).
+    Empty when there is no matching engine or the directory cannot be read.
+    """
+    template = get_model_filename(name, quant_mode, decoder_mode, max_workspace_mb=0)
+    prefix, suffix = template.split("_ws0_", 1)
+    pattern = re.compile(re.escape(prefix) + r"_ws(\d+)_" + re.escape(suffix) + r"\Z")
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    found = []
+    for n in names:
+        m = pattern.match(n)
+        # Only regular files whose name is exactly what get_model_filename
+        # would produce for that budget: "ws04096" parses as 4096 but the
+        # caller would then look for "ws4096", and a directory with an
+        # engine's name would win the max and then fail to load.
+        if (
+            m
+            and str(int(m.group(1))) == m.group(1)
+            and os.path.isfile(os.path.join(directory, n))
+        ):
+            found.append(int(m.group(1)))
+    return sorted(found, reverse=True)
+
+
+def find_cached_workspace_mb(
+    directory: str | os.PathLike[str],
+    name: str,
+    quant_mode: str,
+    decoder_mode: str | None = None,
+) -> int | None:
+    """Return the workspace of an engine already cached for this configuration.
+
+    The automatic workspace is clamped by the VRAM free at startup, which on a
+    shared GPU changes from one start to the next. Because the workspace is
+    part of the engine filename, a start with less free VRAM looked for a
+    different file, missed the cache and rebuilt an engine that was already on
+    disk under another ``ws`` value. The workspace only matters while building:
+    an engine built with any budget is valid for this model, compute type,
+    decoder mode, GPU and TensorRT version, so reuse it. When several exist
+    the largest budget wins, since it had the widest tactic search.
+
+    Returns:
+        int | None: The cached engine's workspace in MiB, or None when there is
+            no matching engine (or the directory cannot be read).
+    """
+    found = find_cached_workspaces_mb(directory, name, quant_mode, decoder_mode)
+    return found[0] if found else None
+
+
+def _file_identity(path: str) -> tuple[int, int, int, int] | None:
+    """Return (device, inode, size, mtime_ns) for ``path``, or None if absent."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _discard_unusable(
+    path: str, seen: tuple[int, int, int, int] | None, err: Exception
+) -> bool:
+    """Delete the unusable checkpoint at ``path`` if it is still the one read.
+
+    Engine checkpoints are multi-GB, so the dead copy is dropped rather than
+    renamed aside. Only when it is still the file this start read: another
+    process sharing the cache dir may already have published a replacement
+    (os.replace gives it a new inode), and deleting that would force a second
+    multi-GB build. missing_ok: that process may also have unlinked it.
+
+    Returns:
+        bool: False when another process replaced the file, which is then worth
+            loading; True when the dead copy was removed (or already gone).
+    """
+    if _file_identity(path) != seen:
+        logger.warning(
+            "Unusable TRT checkpoint at %s was replaced by another process: %s",
+            path,
+            err,
+        )
+        return False
+    logger.warning("Discarding unusable TRT checkpoint at %s: %s", path, err)
+    Path(path).unlink(missing_ok=True)
+    return True
+
+
 def load_trt_model(
     name: str,
     path: str | None = None,
     build: bool = True,
     verbose: bool = False,
     language: str = "auto",
+    repair: bool | None = None,
+    fallbacks: Sequence[str] = (),
 ) -> WhisperTRT:
-    """Load (or build and then load) a TensorRT Whisper model by name."""
+    """Load (or build and then load) a TensorRT Whisper model by name.
+
+    Args:
+        repair: Whether an unusable checkpoint at ``path`` (another GPU or
+            TensorRT version, truncated, or not a WhisperTRT checkpoint) may be
+            deleted and rebuilt. Defaults to True for the managed cache path
+            (``path=None``) and False for a caller-supplied path, which may be
+            a file this library does not own: pass True to opt in.
+        fallbacks: Other checkpoints of the same model (built with another
+            workspace budget) to try, in order, when the one at ``path`` is
+            unusable and ``repair`` is on, before paying for a rebuild. Each
+            one that is unusable too is discarded the same way.
+    """
     logger.debug(
         "Loading TRT model '%s' with compute_type=%s (quant_mode=%s, fp16_mode=%s)",
         name,
@@ -2028,6 +2004,8 @@ def load_trt_model(
     # determine on-disk path — include quant_mode and workspace in filename to avoid
     # silent reuse of an engine built under different settings.
 
+    if repair is None:
+        repair = path is None
     if path is None:
         filename = get_model_filename(
             name,
@@ -2050,6 +2028,7 @@ def load_trt_model(
         # lifetime rather than an inference-shaped one.
         _reclaim_memory()
 
+    seen = _file_identity(path)
     try:
         trt_model = builder.load(path)
     except IncompatibleEngineError as err:
@@ -2057,16 +2036,33 @@ def load_trt_model(
         # different TRT version, or truncated). Filenames are arch-keyed, so
         # this should be rare, but discard the unusable file and rebuild once
         # rather than dying on a cache we know is dead.
-        if not build:
+        if not (build and repair):
             raise
-        logger.warning("Rebuilding unusable TRT checkpoint at %s: %s", path, err)
-        # Engine checkpoints are multi-GB, so drop the dead copy rather than
-        # renaming it aside. missing_ok: another process sharing this cache dir
-        # may have reached the same conclusion and unlinked it first.
-        Path(path).unlink(missing_ok=True)
-        builder.build(path, verbose=verbose)
-        _reclaim_memory()
-        trt_model = builder.load(path)
+        trt_model = None
+        if _discard_unusable(path, seen, err):
+            # A checkpoint from another workspace budget is just as valid for
+            # this GPU and TensorRT version, and loading it costs seconds where
+            # a rebuild costs minutes and GBs of transient memory.
+            for alt in fallbacks:
+                alt_seen = _file_identity(alt)
+                if alt_seen is None:
+                    continue
+                try:
+                    trt_model = builder.load(alt)
+                except IncompatibleEngineError as alt_err:
+                    _discard_unusable(alt, alt_seen, alt_err)
+                    continue
+                except FileNotFoundError:
+                    # Another process sharing the cache dir discarded it.
+                    continue
+                logger.info("Loaded cached TRT checkpoint %s instead.", alt)
+                break
+        if trt_model is None:
+            if not os.path.exists(path):
+                logger.warning("Rebuilding TRT checkpoint at %s.", path)
+                builder.build(path, verbose=verbose)
+                _reclaim_memory()
+            trt_model = builder.load(path)
 
     # Transcribe one window of silence before handing the model back. This is
     # the only check that exercises all three engines end to end -- encoder,

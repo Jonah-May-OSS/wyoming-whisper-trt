@@ -7,6 +7,9 @@ once. These tests mock the CUDA capability query, the TensorRT version, and the
 builder, so they run on CPU-only CI runners (no real GPU needed).
 """
 
+import os
+import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -99,7 +102,7 @@ class TestArchKeyedFilename:
                 get_model_filename(
                     "base.en", "float16", decoder_mode="kv", max_workspace_mb=1024
                 )
-                == "base_en_trt_float16_kv4_ws1024_sm86_trt11_2_1_2.pth"
+                == "base_en_trt_float16_kvgraph4_ws1024_sm86_trt11_2_1_2.pth"
             )
 
     def test_different_trt_versions_never_share_a_filename(self) -> None:
@@ -164,12 +167,25 @@ def _cached_engine(tmp_path: Path) -> Path:
     return path
 
 
-def _load(path: Path, builder: _FakeBuilder, *, build: bool):
+def _load(
+    path: Path,
+    builder: _FakeBuilder,
+    *,
+    build: bool,
+    repair: bool = True,
+    fallbacks: tuple[Path, ...] = (),
+):
     """Invoke load_trt_model with the builder stubbed and warm-up disabled."""
     with patch.dict(
         "whisper_trt.model.MODEL_BUILDERS", {"base.en": builder}, clear=False
     ):
-        return load_trt_model("base.en", path=str(path), build=build)
+        return load_trt_model(
+            "base.en",
+            path=str(path),
+            build=build,
+            repair=repair,
+            fallbacks=[str(f) for f in fallbacks],
+        )
 
 
 class TestIncompatibleEngineRecovery:
@@ -190,6 +206,40 @@ class TestIncompatibleEngineRecovery:
             _load(cached_engine, builder, build=False)
         assert builder.builds == 0
         assert cached_engine.exists(), "cache must be left alone when build=False"
+
+    def test_explicit_path_is_not_repaired_unless_asked(self, cached_engine) -> None:
+        """A caller-supplied checkpoint is never deleted without opting in."""
+        builder = _FakeBuilder(cached_engine, fail_loads=1)
+        with pytest.raises(IncompatibleEngineError):
+            _load(cached_engine, builder, build=True, repair=False)
+        assert builder.builds == 0
+        assert cached_engine.read_bytes() == b"stale engine from another GPU"
+
+    def test_falls_back_to_another_cached_budget(self, cached_engine) -> None:
+        """A valid smaller-workspace engine is loaded instead of rebuilding."""
+        smaller = cached_engine.with_name(cached_engine.name.replace("ws1024", "ws512"))
+        smaller.write_bytes(b"engine")
+        builder = _FakeBuilder(cached_engine, fail_loads=1)
+        model = _load(cached_engine, builder, build=True, fallbacks=(smaller,))
+
+        assert model is not None
+        assert builder.builds == 0, "a usable cached engine needs no rebuild"
+        assert builder.loads == 2
+        assert not cached_engine.exists(), "the dead engine is discarded"
+        assert smaller.exists()
+
+    def test_rebuilds_when_every_fallback_is_unusable(self, cached_engine) -> None:
+        """Dead fallbacks are discarded too, then the chosen budget is rebuilt."""
+        smaller = cached_engine.with_name(cached_engine.name.replace("ws1024", "ws512"))
+        smaller.write_bytes(b"also stale")
+        missing = cached_engine.with_name(cached_engine.name.replace("ws1024", "ws256"))
+        builder = _FakeBuilder(cached_engine, fail_loads=2)
+        model = _load(cached_engine, builder, build=True, fallbacks=(missing, smaller))
+
+        assert model is not None
+        assert builder.builds == 1
+        assert not smaller.exists(), "an unusable fallback is discarded"
+        assert cached_engine.read_bytes() == b"engine"
 
     def test_does_not_retry_forever(self, cached_engine) -> None:
         """A rebuild that still won't deserialize surfaces rather than looping."""
@@ -214,3 +264,118 @@ class TestIncompatibleEngineRecovery:
         with patch.object(builder, "load", side_effect=load_then_race):
             model = _load(cached_engine, builder, build=True)
         assert model is not None
+
+
+def _cached_name(ws: int, version: str = "11.5.0.63", mode: str = "float16") -> str:
+    with _cuda_available(True), _capability(8, 9), _trt_version(version):
+        return get_model_filename("base.en", mode, "kv_graph", max_workspace_mb=ws)
+
+
+def _find(directory: Path, version: str = "11.5.0.63", mode: str = "float16"):
+    from whisper_trt import find_cached_workspace_mb
+
+    with _cuda_available(True), _capability(8, 9), _trt_version(version):
+        return find_cached_workspace_mb(directory, "base.en", mode, "kv_graph")
+
+
+def test_cached_workspace_reuses_an_engine_built_with_another_budget(
+    tmp_path: Path,
+) -> None:
+    """Less free VRAM at startup must not orphan an engine already on disk."""
+    (tmp_path / _cached_name(512)).touch()
+    assert _find(tmp_path) == 512
+
+
+def test_cached_workspace_prefers_the_largest_budget(tmp_path: Path) -> None:
+    """The widest tactic search wins when several engines match."""
+    for ws in (256, 1024, 512):
+        (tmp_path / _cached_name(ws)).touch()
+    assert _find(tmp_path) == 1024
+
+
+def test_cached_workspace_ignores_other_configurations(tmp_path: Path) -> None:
+    """Another TensorRT version or compute type is not a usable engine."""
+    (tmp_path / _cached_name(1024, version="11.2.1.2")).touch()
+    (tmp_path / _cached_name(1024, mode="float32")).touch()
+    (tmp_path / (_cached_name(1024) + ".tmp")).touch()
+    assert _find(tmp_path) is None
+
+
+def test_cached_workspaces_lists_every_budget_largest_first(tmp_path: Path) -> None:
+    """Startup tries each cached engine in turn before rebuilding."""
+    from whisper_trt import find_cached_workspaces_mb
+
+    for ws in (256, 1024, 512):
+        (tmp_path / _cached_name(ws)).touch()
+    with _cuda_available(True), _capability(8, 9), _trt_version("11.5.0.63"):
+        found = find_cached_workspaces_mb(tmp_path, "base.en", "float16", "kv_graph")
+    assert found == [1024, 512, 256]
+
+
+def test_cached_workspace_is_none_for_a_missing_directory(tmp_path: Path) -> None:
+    assert _find(tmp_path / "absent") is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock is POSIX-only")
+def test_abandoned_tmp_cleanup_spares_a_stalled_writer(tmp_path: Path) -> None:
+    """An old temp file still locked by its writer survives; a dead one goes."""
+    import fcntl
+
+    from whisper_trt.model import _ABANDONED_TMP_SECONDS, _reclaim_abandoned_tmp
+
+    target = "base_en_trt_float16_kv4_ws1024_sm86.pth"
+    stalled = tmp_path / f"{target}.live.tmp"
+    dead = tmp_path / f"{target}.dead.tmp"
+    for f in (stalled, dead):
+        f.write_bytes(b"partial")
+        old = time.time() - _ABANDONED_TMP_SECONDS - 60
+        os.utime(f, (old, old))
+    with stalled.open("rb") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+        _reclaim_abandoned_tmp(str(tmp_path), target)
+    assert stalled.exists(), "a locked writer's file must survive"
+    assert not dead.exists(), "an unlocked abandoned file is removed"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock is POSIX-only")
+def test_abandoned_tmp_cleanup_waits_for_a_writer_still_creating(
+    tmp_path: Path,
+) -> None:
+    """A writer paused between mkstemp and its file lock keeps its file."""
+    from whisper_trt.model import (
+        _ABANDONED_TMP_SECONDS,
+        _reclaim_abandoned_tmp,
+        _tmp_creation_guard,
+    )
+
+    target = "base_en_trt_float16_kv4_ws1024_sm86.pth"
+    created = tmp_path / f"{target}.new.tmp"
+    old = time.time() - _ABANDONED_TMP_SECONDS - 60
+    with _tmp_creation_guard(str(tmp_path), target, cleanup=False):
+        # Created but not yet locked, and old enough to look abandoned.
+        created.write_bytes(b"")
+        os.utime(created, (old, old))
+        _reclaim_abandoned_tmp(str(tmp_path), target)
+        assert created.exists(), "cleanup must not race a writer's creation"
+    # Once no writer is creating, an unlocked old file is abandoned.
+    _reclaim_abandoned_tmp(str(tmp_path), target)
+    assert not created.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock is POSIX-only")
+def test_writer_stops_when_the_creation_guard_is_unavailable(
+    tmp_path: Path,
+) -> None:
+    """Without the guard a writer raises instead of racing cleanup."""
+    from whisper_trt.model import _tmp_creation_guard
+
+    target = "base_en_trt_float16_kv4_ws1024_sm86.pth"
+    # A directory where the guard file belongs makes opening it fail.
+    (tmp_path / f".{target}.lock").mkdir()
+    with (
+        pytest.raises(IsADirectoryError),
+        _tmp_creation_guard(str(tmp_path), target, cleanup=False),
+    ):
+        pytest.fail("a writer must not run without the guard")
+    with _tmp_creation_guard(str(tmp_path), target, cleanup=True) as acquired:
+        assert not acquired, "cleanup skips the round instead"

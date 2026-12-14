@@ -88,8 +88,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--decoder-mode",
         default="kv",
-        choices=["kv", "simple"],
-        help="Decoder implementation: 'kv' (fast, more VRAM) or 'simple' (lean)",
+        choices=["kv"],
+        help="Decoder implementation ('simple' was retired in T5)",
     )
     parser.add_argument(
         "--max-workspace-mb",
@@ -249,16 +249,12 @@ def _engine_blob_sizes(engine_path: Path) -> dict[str, int]:
     """Byte sizes of the serialized TRT engines inside a checkpoint.
 
     ``decoder_engine_bytes`` is the combined decoder footprint: the three KV
-    engines (cross-K/V projector, prefill, cached step) or the single
-    full-recompute engine, depending on the checkpoint's decoder mode.
+    engines (cross-K/V projector, prefill, cached step).
     """
     import torch
 
     checkpoint = torch.load(engine_path, map_location="cpu")
-    if checkpoint.get("decoder_mode") == "simple":
-        decoder_keys = ("text_decoder_engine",)
-    else:
-        decoder_keys = ("cross_kv_engine", "prefill_engine", "decoder_step_engine")
+    decoder_keys = ("cross_kv_engine", "prefill_engine", "decoder_step_graph_engine")
     decoder_bytes = sum(len(checkpoint[key]["engine"]) for key in decoder_keys)
     return {
         "encoder_engine_bytes": len(checkpoint["audio_encoder_engine"]["engine"]),
