@@ -34,6 +34,7 @@ import logging
 import os
 import pickle
 import re
+import tempfile
 import time
 import wave
 import zipfile
@@ -396,6 +397,41 @@ def _reclaim_memory() -> None:
         torch.cuda.empty_cache()
     if _MALLOC_TRIM is not None:
         _MALLOC_TRIM(0)
+
+
+# Suffix of a checkpoint being written. Cache discovery matches names ending in
+# the checkpoint extension only, so these are never mistaken for an engine.
+_TMP_SUFFIX = ".tmp"
+# A temporary checkpoint only exists for the seconds torch.save takes, and its
+# mtime moves while it is written. One untouched for this long belongs to a
+# builder that was killed (OOM, eviction) before its cleanup ran.
+_ABANDONED_TMP_SECONDS = 3600
+
+
+def _reclaim_abandoned_tmp(directory: str, target_name: str) -> None:
+    """Delete temporary copies of ``target_name`` left by killed builders.
+
+    Each is a partial multi-GB checkpoint that nothing will ever read. Only
+    files idle for ``_ABANDONED_TMP_SECONDS`` go, so an active writer's file
+    (whose mtime keeps moving) is never touched. Best effort: a failure to list
+    or delete is ignored, since it only costs disk space.
+    """
+    prefix = f"{target_name}."
+    cutoff = time.time() - _ABANDONED_TMP_SECONDS
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    for name in names:
+        if not (name.startswith(prefix) and name.endswith(_TMP_SUFFIX)):
+            continue
+        path = os.path.join(directory, name)
+        try:
+            if os.path.isfile(path) and os.stat(path).st_mtime < cutoff:
+                os.unlink(path)
+                logger.info("Removed abandoned temporary checkpoint %s", path)
+        except OSError:
+            continue
 
 
 # Directory of bundled mono 16 kHz speech clips used to calibrate INT8
@@ -1404,11 +1440,16 @@ class WhisperTRTBuilder:
         _reclaim_memory()
         # Write beside the target and rename into place, so a build killed
         # mid-write (OOM, pod eviction) never leaves a truncated checkpoint at
-        # the cache path for the next start to trip over.
-        # The pid keeps two builders sharing a cache dir off each other's file.
-        tmp_path = f"{output_path}.{os.getpid()}.tmp"
+        # the cache path for the next start to trip over. mkstemp creates the
+        # file exclusively, so two builders sharing a cache dir (even ones in
+        # separate PID namespaces) never write through the same file.
+        out_dir, out_name = os.path.split(os.path.abspath(output_path))
+        _reclaim_abandoned_tmp(out_dir, out_name)
+        fd, tmp_path = tempfile.mkstemp(
+            dir=out_dir, prefix=f"{out_name}.", suffix=_TMP_SUFFIX
+        )
         try:
-            with open(tmp_path, "wb") as f:
+            with os.fdopen(fd, "wb") as f:
                 torch.save(checkpoint, f)
                 f.flush()
                 os.fsync(f.fileno())
@@ -1770,8 +1811,29 @@ def find_cached_workspace_mb(
         names = os.listdir(directory)
     except OSError:
         return None
-    found = [int(m.group(1)) for n in names if (m := pattern.match(n))]
+    found = []
+    for n in names:
+        m = pattern.match(n)
+        # Only regular files whose name is exactly what get_model_filename
+        # would produce for that budget: "ws04096" parses as 4096 but the
+        # caller would then look for "ws4096", and a directory with an
+        # engine's name would win the max and then fail to load.
+        if (
+            m
+            and str(int(m.group(1))) == m.group(1)
+            and os.path.isfile(os.path.join(directory, n))
+        ):
+            found.append(int(m.group(1)))
     return max(found) if found else None
+
+
+def _file_identity(path: str) -> tuple[int, int, int, int] | None:
+    """Return (device, inode, size, mtime_ns) for ``path``, or None if absent."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
 def load_trt_model(
@@ -1780,8 +1842,17 @@ def load_trt_model(
     build: bool = True,
     verbose: bool = False,
     language: str = "auto",
+    repair: bool | None = None,
 ) -> WhisperTRT:
-    """Load (or build and then load) a TensorRT Whisper model by name."""
+    """Load (or build and then load) a TensorRT Whisper model by name.
+
+    Args:
+        repair: Whether an unusable checkpoint at ``path`` (another GPU or
+            TensorRT version, truncated, or not a WhisperTRT checkpoint) may be
+            deleted and rebuilt. Defaults to True for the managed cache path
+            (``path=None``) and False for a caller-supplied path, which may be
+            a file this library does not own: pass True to opt in.
+    """
     logger.debug(
         "Loading TRT model '%s' with compute_type=%s (quant_mode=%s, fp16_mode=%s)",
         name,
@@ -1795,6 +1866,8 @@ def load_trt_model(
     # determine on-disk path — include quant_mode and workspace in filename to avoid
     # silent reuse of an engine built under different settings.
 
+    if repair is None:
+        repair = path is None
     if path is None:
         filename = get_model_filename(
             name,
@@ -1817,6 +1890,7 @@ def load_trt_model(
         # lifetime rather than an inference-shaped one.
         _reclaim_memory()
 
+    seen = _file_identity(path)
     try:
         trt_model = builder.load(path)
     except IncompatibleEngineError as err:
@@ -1824,15 +1898,27 @@ def load_trt_model(
         # different TRT version, or truncated). Filenames are arch-keyed, so
         # this should be rare, but discard the unusable file and rebuild once
         # rather than dying on a cache we know is dead.
-        if not build:
+        if not (build and repair):
             raise
-        logger.warning("Rebuilding unusable TRT checkpoint at %s: %s", path, err)
-        # Engine checkpoints are multi-GB, so drop the dead copy rather than
-        # renaming it aside. missing_ok: another process sharing this cache dir
-        # may have reached the same conclusion and unlinked it first.
-        Path(path).unlink(missing_ok=True)
-        builder.build(path, verbose=verbose)
-        _reclaim_memory()
+        if _file_identity(path) == seen:
+            logger.warning("Rebuilding unusable TRT checkpoint at %s: %s", path, err)
+            # Engine checkpoints are multi-GB, so drop the dead copy rather
+            # than renaming it aside. Only when it is still the file this start
+            # read: another process sharing the cache dir may already have
+            # published a replacement (os.replace gives it a new inode), and
+            # deleting that would force a second multi-GB build.
+            # missing_ok: that process may also have unlinked the dead copy.
+            Path(path).unlink(missing_ok=True)
+        else:
+            logger.warning(
+                "Unusable TRT checkpoint at %s was replaced by another process; "
+                "loading the replacement: %s",
+                path,
+                err,
+            )
+        if not os.path.exists(path):
+            builder.build(path, verbose=verbose)
+            _reclaim_memory()
         trt_model = builder.load(path)
 
     # Transcribe one window of silence before handing the model back. This is

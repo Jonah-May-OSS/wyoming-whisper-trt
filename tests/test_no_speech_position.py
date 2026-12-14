@@ -20,6 +20,7 @@ from whisper_trt._decoder import DecodeRequest, PrefillResult
 from whisper_trt.model import WhisperTRT
 
 SOT, NO_SPEECH, EOT, LANG = 5, 2, 1, 6
+WORD = 0  # below eot, so it is transcript text
 VOCAB = 8
 
 
@@ -41,6 +42,7 @@ def _logits(peak: int) -> torch.Tensor:
 
 SILENT = _logits(NO_SPEECH)  # softmax ~1.0 on <|nospeech|>
 SPEECH = _logits(EOT)  # ~0 on <|nospeech|>; greedy picks eot
+FIRST_WORD = _logits(WORD)  # ~0 on <|nospeech|>; greedy picks a real token
 
 
 def _request(threshold: float | None) -> DecodeRequest:
@@ -88,26 +90,63 @@ class _FakeKV:
 
 
 class _FakeGraph(_FakeKV):
-    """CUDA-graph decoder: ``prime`` prefills and readies the step graph."""
+    """CUDA-graph decoder: ``prime`` prefills and readies the step graph.
+
+    Every issued step predicts eot, so a prompt whose last logits pick
+    ``WORD`` decodes to the text "0" -- nonempty unless the gate stops it.
+    """
 
     def __init__(self, sot_logits: torch.Tensor, last: torch.Tensor) -> None:
         super().__init__(sot_logits, last)
         self.primed = 0
+        self.issued = 0
+        self.in_flight = 0
 
     def prime(self, ids: list[int], cross_kv: torch.Tensor) -> PrefillResult:
         self.primed += 1
         return self.prefill(ids, cross_kv)
 
+    def pending(self) -> int:
+        return self.in_flight
+
+    def can_step(self) -> bool:
+        return True
+
+    def issue(self) -> None:
+        self.issued += 1
+        self.in_flight += 1
+
+    def collect(self) -> int:
+        self.in_flight -= 1
+        return EOT
+
 
 class TestGraph:
     def test_silence_at_sot_is_suppressed(self) -> None:
-        decoder = _FakeGraph(SILENT, SPEECH)
+        decoder = _FakeGraph(SILENT, FIRST_WORD)
         text, _, _ = _model(decoder)._decode_sequence_kv_graph(
             cast(Any, _Tok()), _request(0.6)
         )
         assert text == ""
+        assert decoder.issued == 0
         assert decoder.prefills == [[SOT, LANG]]
         assert decoder.primed == 1
+
+    def test_disabled_gate_decodes_silence(self) -> None:
+        decoder = _FakeGraph(SILENT, FIRST_WORD)
+        text, _, _ = _model(decoder)._decode_sequence_kv_graph(
+            cast(Any, _Tok()), _request(None)
+        )
+        assert text == str(WORD)
+        assert decoder.issued > 0
+
+    def test_speech_at_sot_decodes(self) -> None:
+        decoder = _FakeGraph(SPEECH, FIRST_WORD)
+        text, _, _ = _model(decoder)._decode_sequence_kv_graph(
+            cast(Any, _Tok()), _request(0.6)
+        )
+        assert text == str(WORD)
+        assert decoder.issued > 0
 
     def test_speech_at_sot_prefills_the_whole_prompt_once(self) -> None:
         decoder = _FakeGraph(SPEECH, SPEECH)

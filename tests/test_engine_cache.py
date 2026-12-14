@@ -164,12 +164,12 @@ def _cached_engine(tmp_path: Path) -> Path:
     return path
 
 
-def _load(path: Path, builder: _FakeBuilder, *, build: bool):
+def _load(path: Path, builder: _FakeBuilder, *, build: bool, repair: bool = True):
     """Invoke load_trt_model with the builder stubbed and warm-up disabled."""
     with patch.dict(
         "whisper_trt.model.MODEL_BUILDERS", {"base.en": builder}, clear=False
     ):
-        return load_trt_model("base.en", path=str(path), build=build)
+        return load_trt_model("base.en", path=str(path), build=build, repair=repair)
 
 
 class TestIncompatibleEngineRecovery:
@@ -190,6 +190,14 @@ class TestIncompatibleEngineRecovery:
             _load(cached_engine, builder, build=False)
         assert builder.builds == 0
         assert cached_engine.exists(), "cache must be left alone when build=False"
+
+    def test_explicit_path_is_not_repaired_unless_asked(self, cached_engine) -> None:
+        """A caller-supplied checkpoint is never deleted without opting in."""
+        builder = _FakeBuilder(cached_engine, fail_loads=1)
+        with pytest.raises(IncompatibleEngineError):
+            _load(cached_engine, builder, build=True, repair=False)
+        assert builder.builds == 0
+        assert cached_engine.read_bytes() == b"stale engine from another GPU"
 
     def test_does_not_retry_forever(self, cached_engine) -> None:
         """A rebuild that still won't deserialize surfaces rather than looping."""

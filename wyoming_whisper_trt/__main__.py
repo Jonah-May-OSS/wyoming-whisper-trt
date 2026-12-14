@@ -522,7 +522,9 @@ async def main() -> None:
         logger.warning(
             "--decoder-mode simple is deprecated and now runs 'kv' with "
             "--no-prefill-engine (about the same VRAM and speed). "
-            "Set DECODER_MODE=kv to silence this."
+            "To keep this setup and silence the warning, set DECODER_MODE=kv "
+            "and pass --no-prefill-engine (DECODER_MODE=kv alone also loads "
+            "the prefill engine, which uses more VRAM)."
         )
         args.decoder_mode = "kv"
         args.prefill_engine = False
@@ -554,31 +556,33 @@ async def main() -> None:
         )
         sys.exit(1)
 
-    # Resolve the build-time workspace budget. When unset, pick one from the
-    # model size and free VRAM (more generous for large models); an explicit
-    # --max-workspace-mb always wins. Does not control runtime VRAM.
-    WhisperTRTBuilder.max_workspace_explicit = args.max_workspace_mb is not None
-    if args.max_workspace_mb is None:
-        # An engine already on disk wins over a fresh pick: the fresh pick
-        # depends on how much VRAM happens to be free right now, and a
-        # different answer would rebuild an engine that already exists.
-        cached_mb = find_cached_workspace_mb(
-            download_path, model_name, WhisperTRTBuilder.get_compute_type()
-        )
-        if cached_mb is not None:
-            args.max_workspace_mb = cached_mb
-            logger.debug("Reusing cached engine's workspace: %d MiB.", cached_mb)
-        else:
-            args.max_workspace_mb = auto_workspace_mb(model_name)
-            logger.debug(
-                "Auto-selected TensorRT workspace: %d MiB.", args.max_workspace_mb
-            )
-    WhisperTRTBuilder.max_workspace_size = args.max_workspace_mb << 20
-    logger.debug("TensorRT max workspace set to %d MiB.", args.max_workspace_mb)
-
     # Load Whisper TRT model
     try:
         logger.info("Loading Whisper TRT model '%s'...", model_name)
+        # Resolve the build-time workspace budget. When unset, pick one from the
+        # model size and free VRAM (more generous for large models); an explicit
+        # --max-workspace-mb always wins. Does not control runtime VRAM. This is
+        # inside the try because an unsupported model name raises from the
+        # cached-engine lookup, and it must get the same startup error as a
+        # failed load.
+        WhisperTRTBuilder.max_workspace_explicit = args.max_workspace_mb is not None
+        if args.max_workspace_mb is None:
+            # An engine already on disk wins over a fresh pick: the fresh pick
+            # depends on how much VRAM happens to be free right now, and a
+            # different answer would rebuild an engine that already exists.
+            cached_mb = find_cached_workspace_mb(
+                download_path, model_name, WhisperTRTBuilder.get_compute_type()
+            )
+            if cached_mb is not None:
+                args.max_workspace_mb = cached_mb
+                logger.debug("Reusing cached engine's workspace: %d MiB.", cached_mb)
+            else:
+                args.max_workspace_mb = auto_workspace_mb(model_name)
+                logger.debug(
+                    "Auto-selected TensorRT workspace: %d MiB.", args.max_workspace_mb
+                )
+        WhisperTRTBuilder.max_workspace_size = args.max_workspace_mb << 20
+        logger.debug("TensorRT max workspace set to %d MiB.", args.max_workspace_mb)
         # The built TRT engine checkpoint lives in the download dir. Its
         # filename encodes compute type, decoder mode, workspace budget, and the
         # GPU compute capability, so a dir shared between machines with
@@ -597,6 +601,9 @@ async def main() -> None:
             build=True,
             verbose=args.debug,
             language=args.language,
+            # The path is this server's own cache filename, so an unusable file
+            # there is safe to delete and rebuild.
+            repair=True,
         )
         logger.info("Whisper TRT model '%s' loaded successfully.", model_name)
         _log_runtime_configuration(model_name, args.language)
