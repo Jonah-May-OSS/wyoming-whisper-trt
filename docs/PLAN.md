@@ -183,17 +183,17 @@ Phase 1. Check: `.venv/bin/python script/parity --ref <Phase 1 ckpt> --new <new 
 identical, and `python -c "import wyoming_whisper_trt.__main__, sys; assert not {'torch','torch2trt','whisper'} & sys.modules.keys()"`;
 whole-process RSS and VRAM recorded vs Phase 1.
 
-**Decide:**
+**Decided** (2026-12-14, all three as recommended; reasons in `docs/decisions.md`):
 - **Checkpoint format.** Today it is a torch pickle (`torch.load(..., weights_only=True)`,
-  `whisper_trt/model.py:1807`). Recommend: an uncompressed zip (or directory)
+  `whisper_trt/model.py:1807`). Decided: an uncompressed zip (or directory)
   holding `manifest.json` (dims, version, decoder mode, engine names, TRT version,
   VC flag) plus one `.engine` file per engine. No pickle at all, so it is also
   safer than today, and engines can be mmapped/streamed into deserialize.
-- **Mel spectrogram on CPU (numpy) vs a small TRT engine.** Recommend: numpy on CPU
+- **Mel spectrogram on CPU (numpy) vs a small TRT engine.** Decided: numpy on CPU
   first (real-FFT over ≤30 s is a few ms; audio already arrives as numpy from
   `handler.py:33-87`); move to an engine only if T3's timing says it is on the
   critical path.
-- **CUDA access.** Recommend: `cuda-python` (`cuda.bindings.runtime`) for streams,
+- **CUDA access.** Decided: `cuda-python` (`cuda.bindings.runtime`) for streams,
   `cudaMalloc`, pinned host buffers, events and stream-capture graphs. It was
   already used for the lean A/B and is small.
 
