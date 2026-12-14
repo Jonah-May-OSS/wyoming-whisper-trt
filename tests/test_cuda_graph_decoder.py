@@ -6,6 +6,8 @@ behaves the same whether or not capture succeeded. The arithmetic itself is
 the engines' and is covered by the end-to-end test on the GPU runner.
 """
 
+from typing import Any, cast
+
 import pytest
 import torch
 from torch import nn
@@ -423,7 +425,7 @@ class TestPrefillEngineLoading:
         yield
         WhisperTRTBuilder.load_prefill_engine = flag
 
-    def _load(self, monkeypatch: pytest.MonkeyPatch, mode: str) -> tuple[object, list]:
+    def _load(self, monkeypatch: pytest.MonkeyPatch, mode: str) -> tuple[Any, list]:
         import whisper_trt.model as model_mod
 
         loaded: list[str] = []
@@ -434,7 +436,9 @@ class TestPrefillEngineLoading:
 
         monkeypatch.setattr(model_mod, "_load_engine_module", fake_load)
         monkeypatch.setattr(model_mod.TextDecoderTRTKVGraph, "__init__", _capture_init)
-        decoder = WhisperTRTBuilder._load_text_decoder({"decoder_mode": mode}, None)
+        decoder = WhisperTRTBuilder._load_text_decoder(
+            {"decoder_mode": mode}, cast(Any, None)
+        )
         return decoder, loaded
 
     def test_flag_defaults_to_loading_it(self) -> None:

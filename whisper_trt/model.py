@@ -666,7 +666,7 @@ class WhisperTRT(nn.Module):
         """
         chunks: list[str] = []
         decode_start = time.perf_counter()
-        decoder = cast(TextDecoderTRTKVGraph, self.decoder)
+        decoder = self.decoder
 
         cross_kv = decoder.compute_cross_kv(request.audio_features)
         prompt_ids = request.out_tokens[0, : request.prompt_len].tolist()
