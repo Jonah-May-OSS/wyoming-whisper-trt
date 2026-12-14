@@ -34,10 +34,14 @@ import logging
 import os
 import pickle
 import re
+import sys
 import tempfile
 import time
 import wave
 import zipfile
+
+if sys.platform != "win32":  # Windows cannot unlink an open file anyway.
+    import fcntl
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -408,13 +412,27 @@ _TMP_SUFFIX = ".tmp"
 _ABANDONED_TMP_SECONDS = 3600
 
 
+def _lock_tmp(fd: int) -> None:
+    """Hold an exclusive advisory lock on a temporary checkpoint being written.
+
+    The lock lives as long as the writer process holds the file open, however
+    long it stalls, and the kernel drops it when the process dies. That is what
+    tells _reclaim_abandoned_tmp an active writer's file from a dead one's.
+    """
+    if sys.platform != "win32":
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+
 def _reclaim_abandoned_tmp(directory: str, target_name: str) -> None:
     """Delete temporary copies of ``target_name`` left by killed builders.
 
-    Each is a partial multi-GB checkpoint that nothing will ever read. Only
-    files idle for ``_ABANDONED_TMP_SECONDS`` go, so an active writer's file
-    (whose mtime keeps moving) is never touched. Best effort: a failure to list
-    or delete is ignored, since it only costs disk space.
+    Each is a partial multi-GB checkpoint that nothing will ever read. A file
+    goes only when it is idle for ``_ABANDONED_TMP_SECONDS`` and no process
+    holds its lock (see _lock_tmp), so a writer that stalls for longer than the
+    age limit keeps its file. The age limit also covers the instant between
+    mkstemp creating a file and its writer locking it. On Windows an open file
+    cannot be unlinked, which protects writers there. Best effort: a failure to
+    list or delete is ignored, since it only costs disk space.
     """
     prefix = f"{target_name}."
     cutoff = time.time() - _ABANDONED_TMP_SECONDS
@@ -427,11 +445,21 @@ def _reclaim_abandoned_tmp(directory: str, target_name: str) -> None:
             continue
         path = os.path.join(directory, name)
         try:
-            if os.path.isfile(path) and os.stat(path).st_mtime < cutoff:
-                os.unlink(path)
-                logger.info("Removed abandoned temporary checkpoint %s", path)
+            if not os.path.isfile(path) or os.stat(path).st_mtime >= cutoff:
+                continue
+            fd = os.open(path, os.O_RDONLY)
         except OSError:
             continue
+        try:
+            if sys.platform != "win32":
+                # Held by a live writer: leave it alone.
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.unlink(path)
+            logger.info("Removed abandoned temporary checkpoint %s", path)
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
 
 
 # Directory of bundled mono 16 kHz speech clips used to calibrate INT8
@@ -1450,10 +1478,13 @@ class WhisperTRTBuilder:
         )
         try:
             with os.fdopen(fd, "wb") as f:
+                # Locked until published, so cleanup by another builder can
+                # never take this file however long the write stalls.
+                _lock_tmp(f.fileno())
                 torch.save(checkpoint, f)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_path, output_path)
+                os.replace(tmp_path, output_path)
         finally:
             Path(tmp_path).unlink(missing_ok=True)
 

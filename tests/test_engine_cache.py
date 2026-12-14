@@ -7,6 +7,9 @@ once. These tests mock the CUDA capability query, the TensorRT version, and the
 builder, so they run on CPU-only CI runners (no real GPU needed).
 """
 
+import os
+import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -311,3 +314,24 @@ def test_cached_workspaces_lists_every_budget_largest_first(tmp_path: Path) -> N
 
 def test_cached_workspace_is_none_for_a_missing_directory(tmp_path: Path) -> None:
     assert _find(tmp_path / "absent") is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock is POSIX-only")
+def test_abandoned_tmp_cleanup_spares_a_stalled_writer(tmp_path: Path) -> None:
+    """An old temp file still locked by its writer survives; a dead one goes."""
+    import fcntl
+
+    from whisper_trt.model import _ABANDONED_TMP_SECONDS, _reclaim_abandoned_tmp
+
+    target = "base_en_trt_float16_kv4_ws1024_sm86.pth"
+    stalled = tmp_path / f"{target}.live.tmp"
+    dead = tmp_path / f"{target}.dead.tmp"
+    for f in (stalled, dead):
+        f.write_bytes(b"partial")
+        old = time.time() - _ABANDONED_TMP_SECONDS - 60
+        os.utime(f, (old, old))
+    with stalled.open("rb") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+        _reclaim_abandoned_tmp(str(tmp_path), target)
+    assert stalled.exists(), "a locked writer's file must survive"
+    assert not dead.exists(), "an unlocked abandoned file is removed"
