@@ -220,6 +220,10 @@ whole-process RSS and VRAM recorded vs Phase 1.
   checkpoint's child runs from its own checkout (and its own `PYTHONPATH`), since new
   code can't read the old format. The Phase 1 close used a pod-only patch for this.
   Check: parity of the Phase 1 tree against itself via two trees reports OK.
+  - *In progress:* flags added; each child runs `<tree>/script/parity` from the tree with the
+    tree and its `torch2trt` submodule first on `PYTHONPATH`, and `--ref`/`--new` are
+    resolved before children change directory. Unit tests cover the launch
+    (`tests/test_parity_trees.py`). The GPU check (Phase 1 tree vs itself) is still to run.
 - [ ] **T1 — Checkpoint converter + reader** (`whisper_trt/ckpt.py`): write the new
   format from the builder; read it with no torch. Stream engines into deserialize
   rather than holding every engine's bytes at once: the Phase 1 load peak is 389 MiB
