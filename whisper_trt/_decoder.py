@@ -10,6 +10,7 @@ a growing KV cache, so per-token work is O(prefix) instead of O(prefix^2).
 """
 
 import logging
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -441,10 +442,20 @@ class TextDecoderTRTKVGraph(nn.Module):
 
     Token feedback stays on the device: the argmax result is written straight
     back into the token buffer the next replay reads, so no host round-trip is
-    needed to advance. One ``.item()`` per token remains, purely to test for
-    end-of-transcript, which preserves the dynamic decoder's exact stopping
-    behaviour.
+    needed to advance. The host still reads every token, to test for
+    end-of-transcript and keep the dynamic decoder's exact stopping behaviour,
+    but it need not wait for it before queueing the next step: ``issue()``
+    queues a replay plus an async copy of its token into pinned memory, and
+    ``collect()`` waits for the oldest one. Issuing step N+1 before collecting
+    token N keeps the GPU busy while Python handles token N.
     """
+
+    # Pinned host slots for token readback, created on first issue(). Two are
+    # enough for one step of look-ahead; a slot is reused only after
+    # collect() has read it.
+    _readback: list[tuple[Tensor, Any]] | None = None
+    _readback_next = 0
+    _pending: deque[int] | None = None
 
     def __init__(
         self,
@@ -654,6 +665,7 @@ class TextDecoderTRTKVGraph(nn.Module):
         self._pos.fill_(prompt_len)
         self._token.fill_(first_token)
         self._host_pos = prompt_len
+        self._reset_pending()
 
     @torch.no_grad()
     def prefill_by_steps(self, prompt_ids: list[int], cross_kv: Tensor) -> Tensor:
@@ -690,6 +702,7 @@ class TextDecoderTRTKVGraph(nn.Module):
                 # A copy: the next replay overwrites ``_logits`` in place.
                 self.first_logits = self._logits.to(torch.float32, copy=True)
         self._host_pos = len(prompt_ids)
+        self._reset_pending()
         return self._logits.float()
 
     def _ensure_graph(self, device: torch.device) -> None:
@@ -722,22 +735,80 @@ class TextDecoderTRTKVGraph(nn.Module):
         """True while the fixed-capacity cache still has room."""
         return self._host_pos < self.capacity
 
+    def _reset_pending(self) -> None:
+        """Forget steps still in flight from a previous utterance.
+
+        Their copies land in slots the next issue() overwrites in stream
+        order, so dropping them is safe without waiting on them.
+        """
+        if self._pending is not None:
+            self._pending.clear()
+
+    @torch.no_grad()
+    def issue(self) -> None:
+        """Queue one step and an async readback of the token it predicts.
+
+        Returns without waiting for the GPU. At most two steps may be in
+        flight; collect() returns their tokens in issue order.
+        """
+        if not self._ready:
+            raise RuntimeError("begin() must be called before issue() or step().")
+        if self._readback is None or self._pending is None:
+            pinned = self._token.is_cuda
+            self._readback = [
+                (
+                    torch.empty(
+                        self._token.shape,
+                        dtype=self._token.dtype,
+                        pin_memory=pinned,
+                    ),
+                    torch.cuda.Event() if pinned else None,
+                )
+                for _ in range(2)
+            ]
+            self._readback_next = 0
+            self._pending = deque()
+        if len(self._pending) >= len(self._readback):
+            raise RuntimeError("collect() a token before issuing a third step.")
+        if self._graph is not None:
+            self._graph.replay()
+        else:
+            self._step_body()
+        self._host_pos += 1
+        slot = self._readback_next
+        self._readback_next = (slot + 1) % len(self._readback)
+        buffer, event = self._readback[slot]
+        buffer.copy_(self._token, non_blocking=True)
+        if event is not None:
+            event.record()
+        self._pending.append(slot)
+
+    def collect(self) -> int:
+        """Wait for the oldest issued step and return its token id."""
+        if not self._pending or self._readback is None:
+            raise RuntimeError("collect() called with no step in flight.")
+        buffer, event = self._readback[self._pending.popleft()]
+        if event is not None:
+            event.synchronize()
+        return int(buffer.item())
+
+    def pending(self) -> int:
+        """How many issued steps have not been collected yet."""
+        return len(self._pending) if self._pending is not None else 0
+
     @torch.no_grad()
     def step(self) -> int:
         """Advance one token and return the id it predicts.
 
         Replays the captured graph when there is one, and runs the identical
         body directly when capture was unavailable -- same arithmetic, same
-        buffers, just without the launch saving.
+        buffers, just without the launch saving. Synchronous: issue() then
+        collect(), so nothing may be in flight already.
         """
-        if not self._ready:
-            raise RuntimeError("begin() must be called before step().")
-        if self._graph is not None:
-            self._graph.replay()
-        else:
-            self._step_body()
-        self._host_pos += 1
-        return int(self._token.item())
+        if self.pending():
+            raise RuntimeError("step() called with steps still in flight.")
+        self.issue()
+        return self.collect()
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         """Unused. Drive the decoder via compute_cross_kv()/prefill()/step()."""

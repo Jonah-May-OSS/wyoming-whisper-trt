@@ -689,9 +689,22 @@ class WhisperTRT(nn.Module):
         if self_kv is not None:
             decoder.begin(cross_kv, self_kv, request.prompt_len, next_token_id)
 
+        # Pipelined: the step that predicts the next token is queued before
+        # the host reads the current one, so the GPU never idles while Python
+        # does the per-token bookkeeping. The token after an eot is computed
+        # and discarded (one ~0.7 ms step the GPU runs after the reply is
+        # already on its way); the tokens kept are exactly the synchronous
+        # loop's, since each step still feeds on the device-side argmax.
         last_token_id = -1
         while request.cur_len < request.max_len:
             last_token_id = next_token_id
+            if (
+                last_token_id != tokenizer.eot
+                and decoder.pending() == 0
+                and request.cur_len + 1 < request.max_len
+                and decoder.can_step()
+            ):
+                decoder.issue()
             request.out_tokens[0, request.cur_len] = last_token_id
             request.cur_len += 1
 
@@ -701,13 +714,17 @@ class WhisperTRT(nn.Module):
 
             if last_token_id == tokenizer.eot or request.cur_len >= request.max_len:
                 break
-            if not decoder.can_step():
-                # Cache capacity is n_text_ctx, the same ceiling the dynamic
-                # decoder's engine has, so this is unreachable in practice.
+            if decoder.pending() == 0:
+                # Nothing was issued because the cache is full. Capacity is
+                # n_text_ctx, the same ceiling the dynamic decoder's engine
+                # has, so this is unreachable in practice.
                 logger.warning("KV cache capacity reached; stopping decode early.")
                 break
 
-            next_token_id = decoder.step()
+            # Look one step ahead before waiting on this one.
+            if request.cur_len + 1 < request.max_len and decoder.can_step():
+                decoder.issue()
+            next_token_id = decoder.collect()
 
         end_index = request.cur_len
         if last_token_id == tokenizer.eot:
