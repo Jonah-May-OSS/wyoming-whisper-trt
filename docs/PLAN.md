@@ -95,13 +95,23 @@ Transcripts are unchanged and step latency is no worse. Check:
   > correctly, p50 deltas −0.6…+1.6 %, total +0.4 %. Not done: per-engine timings (only
   > per-transcribe) and VRAM (child pids aren't visible to nvidia-smi in the container);
   > T2 adds a per-engine step timing if the transcribe total is too coarse for the +3 % gate.
-- [ ] **T2 — Fold embed + LN + logits + argmax into the step engine**
+- [x] **T2 — Fold embed + LN + logits + argmax into the step engine**
   Changes: the step module wrapped for export in `whisper_trt/model.py` /
   `_decoder.py`; inputs `token_id:int32[1,1]`, `pos:int32[1]`, `self_kv`, `cross_kv`;
   outputs `next_token:int32[1]`, `new_kv`. KV scatter by device-side `pos` moves
   into the graph (ScatterElements) if TRT builds it cleanly, else stays a separate
   tiny kernel noted in the summary · Check: parity harness identical on the pod,
   step p50 ≤ +3% · Depends on: T1
+  > **Summary:** `FusedGraphDecoderStep` (tag `kvgraph2`): token+pos in; next token,
+  > new K/V and logits out (logits kept for the no-speech check); the mask is derived
+  > from `pos` in-engine. Deviations: I/O is int64 (`index_copy_` needs it); the K/V
+  > scatter stays a torch kernel (TRT can't alias the cache in/out). Needed a torch2trt
+  > fix (flattener dropped int tensors), submodule bumped (Jonah-May-OSS/torch2trt#20).
+  > A/B on glados-02 (RTX 3050, sm86; both engines built there, 3×30 runs, 4 clips):
+  > texts identical; p50 73.41 → 70.26 ms (−3.15 ms, −4.3%), no-prefill 91.73 → 84.29
+  > (−7.44, −8.1%). Costs until T4 drops the torch copy of the embedding: step engine
+  > 44.9 → 94.8 MB, ckpt 305.0 → 336.7 MB (+31.7, +10.4%), VRAM 540 → 550 MiB (+10,
+  > +1.9%); steady RSS 1568 → 1547 MiB (−21, −1.3%), load peak 1581 → 1752 (+171).
 - [ ] **T3 — Same for prefill (token ids in; first token + SOT logits out)**
   Changes: prefill export + `KVDecoder.prefill` · Check: parity identical incl. the
   no-speech gate on silence · Depends on: T2
@@ -211,6 +221,13 @@ pod RSS/VRAM recorded vs today.
 - **Builder trigger.** Recommend: the builder is idempotent — exits 0 at once when
   `manifest.json` matches model, compute type, GPU arch and TRT version, so it can
   run on every pod start.
+- **Mixed GPUs** (lab: glados-01 RTX 4070 Ti sm89, glados-02 RTX 3050 sm86).
+  Engines only load on the SM they were built for, so the builder runs beside the
+  server (initContainer / same compose host and `NVIDIA_VISIBLE_DEVICES`), and the
+  volume holds one engine per GPU. Recommend: key on GPU name as well as SM (same-SM
+  cards load each other's engines but with untuned tactics and a TRT warning).
+  TRT hardware-compat (`AMPERE_PLUS`) as an opt-in only: one engine for both, slower,
+  no Turing/Jetson.
 
 ### Tasks
 

@@ -57,7 +57,7 @@ from ._decoder import (
     CrossKVProjector,
     DecoderEngines,
     DecodeRequest,
-    GraphCachedDecoderStep,
+    FusedGraphDecoderStep,
     PrefillDecoder,
     TextDecoderEngine,
     TextDecoderState,
@@ -1400,32 +1400,38 @@ class WhisperTRTBuilder:
 
         A single optimization profile with min == opt == max also lets
         TensorRT specialise tactics for the one shape it will ever see.
+
+        The engine runs the whole step, token id to next token id (see
+        :class:`FusedGraphDecoderStep`), so the replayed graph around it is
+        only the engine, the cache scatter and the position/token update.
         """
         dims = cls._load_model_once()
         model_inst = load_model(cls.model).cuda().eval()
-        module = GraphCachedDecoderStep(model_inst.decoder.blocks, dims.n_text_head)
+        capacity = dims.n_text_ctx
+        module = FusedGraphDecoderStep(
+            model_inst.decoder, dims.n_text_head, capacity
+        ).cuda()
 
         n_layers = dims.n_text_layer
         n_state = dims.n_text_state
         n_audio_ctx = dims.n_audio_ctx
-        capacity = dims.n_text_ctx
 
-        x = torch.randn(1, 1, n_state).cuda()
+        # Any in-range token and position will do; the position only decides
+        # which cache slots the derived mask leaves live.
+        token = torch.zeros(1, 1, dtype=torch.long).cuda()
+        pos = torch.tensor([3], dtype=torch.long).cuda()
         self_kv = torch.randn(2, n_layers, 1, capacity, n_state).cuda()
         cross_kv = torch.randn(2, n_layers, 1, n_audio_ctx, n_state).cuda()
-        # Zeros, not randn: the mask is additive and -inf entries would make the
-        # traced softmax produce NaNs during ONNX export's shape inference.
-        mask = torch.zeros(1, capacity + 1).cuda()
 
         _reclaim_memory()
         with disable_sdpa():
             return _torch2trt_convert(
                 module,
-                [x, self_kv, cross_kv, mask],
+                [token, pos, self_kv, cross_kv],
                 use_onnx=True,
                 int8_mode=False,
-                input_names=["x", "self_kv", "cross_kv", "mask"],
-                output_names=["hidden", "new_self_kv"],
+                input_names=["token", "pos", "self_kv", "cross_kv"],
+                output_names=["next_token", "new_self_kv", "logits"],
                 max_workspace_size=cls._effective_workspace(),
                 fp16_mode=cls._decoder_fp16(),
                 log_level=_trt_log_level(cls.verbose),
@@ -1945,9 +1951,11 @@ MODEL_BUILDERS = {
 # serialized layout changes so stale checkpoints are rebuilt rather than
 # mis-loaded; the two modes also get distinct tags so their caches never
 # collide. "kv4" = the three-engine KV-cached decoder (cross_kv + prefill +
-# step); "simple1" = the single full-recompute decoder engine. Pre-schema
+# step); "simple1" = the single full-recompute decoder engine; "kvgraph2" =
+# the fixed-capacity CUDA-graph step engine taking a token id and returning the
+# next one (kvgraph1 took and returned hidden states). Pre-schema
 # engines used no tag, so those files remain on disk untouched.
-_ENGINE_SCHEMA = {"kv": "kv4", "simple": "simple1", "kv_graph": "kvgraph1"}
+_ENGINE_SCHEMA = {"kv": "kv4", "simple": "simple1", "kv_graph": "kvgraph2"}
 
 
 def get_model_filename(

@@ -292,6 +292,73 @@ class GraphCachedDecoderStep(nn.Module):
         return "Fixed-capacity cached decoder step (CUDA-graph friendly)"
 
 
+class FusedGraphDecoderStep(nn.Module):
+    """Token id in, next token id out: one whole decode step as one engine.
+
+    Wraps :class:`GraphCachedDecoderStep` with everything the graph decoder
+    used to run in torch around the engine: the token and positional
+    embeddings, the additive mask for the current position, the final layer
+    norm, the tied-weight output projection and the argmax. In the replayed
+    CUDA graph those were about a dozen separate kernels per token; inside the
+    engine TensorRT fuses them with the blocks.
+
+    The mask is derived from ``pos`` here rather than looked up from a
+    ``C x (C + 1)`` table: cache slots ``0..pos-1`` and the appended new token
+    (slot ``C``) are live, everything else is ``-inf``. The new token is always
+    live, so no row is all ``-inf`` and the softmax never sees NaN, even with
+    the dummy position used for export.
+
+    The K/V scatter into the cache stays outside: TensorRT cannot alias an
+    input to an output, so writing the slot in-engine would mean returning the
+    whole cache every step.
+    """
+
+    def __init__(self, decoder: Any, n_head: int, capacity: int) -> None:
+        super().__init__()
+        self.step = GraphCachedDecoderStep(decoder.blocks, n_head)
+        self.token_embedding = decoder.token_embedding
+        self.positional_embedding = decoder.positional_embedding
+        self.ln = decoder.ln
+        # A constant in the exported graph: slot indices for the C cache slots
+        # plus the new token at index C.
+        self.register_buffer(
+            "slots", torch.arange(capacity + 1, dtype=torch.long), persistent=False
+        )
+        self.capacity = capacity
+
+    @torch.no_grad()
+    def forward(
+        self, token: Tensor, pos: Tensor, self_kv: Tensor, cross_kv: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Advance one token.
+
+        Args:
+            token: Current token id, int64 ``[1, 1]``.
+            pos: Its absolute position, int64 ``[1]``.
+            self_kv: Full-capacity cache, ``[2, n_layers, 1, C, n_state]``.
+            cross_kv: Precomputed cross K/V, ``[2, n_layers, 1, n_audio_ctx, n_state]``.
+
+        Returns:
+            The predicted next token (int64 ``[1, 1]``), this token's new K/V
+            ``[2, n_layers, 1, 1, n_state]`` and the logits ``[1, 1, n_vocab]``
+            (kept for the no-speech check at the start-of-transcript token).
+        """
+        x = self.token_embedding(token) + self.positional_embedding.index_select(0, pos)
+        live = (self.slots < pos) | (self.slots == self.capacity)
+        mask = torch.zeros_like(self.slots, dtype=x.dtype).masked_fill(
+            ~live, float("-inf")
+        )
+        hidden, new_kv = self.step(x, self_kv, cross_kv, mask.unsqueeze(0))
+        hidden = self.ln(hidden)
+        weight = self.token_embedding.weight
+        logits = hidden.to(weight.dtype) @ weight.transpose(0, 1)
+        return logits.argmax(dim=-1), new_kv, logits
+
+    def summary(self) -> str:
+        """Return a short human-readable component summary."""
+        return "Fused embed + step + logits + argmax decoder step (CUDA-graph friendly)"
+
+
 class PrefillDecoder(nn.Module):
     """Process the whole prompt in one masked pass, emitting the initial cache.
 
@@ -490,21 +557,24 @@ class TextDecoderTRTKVGraph(nn.Module):
     def _allocate(self, device: torch.device) -> None:
         """Allocate every static buffer and bind the engine to them once."""
         engine = self.engines.step.engine
+        names = {engine.get_tensor_name(i) for i in range(engine.num_io_tensors)}
+        if "token" not in names:
+            raise RuntimeError(
+                "This CUDA-graph decoder engine predates the fused step engine "
+                "(kvgraph2); delete the checkpoint so it is rebuilt."
+            )
         cap = self.capacity
         n_l, n_s = self.n_layers, self.n_state
 
         def dt(name: str) -> torch.dtype:
             return _engine_torch_dtype(engine, name)
 
-        self._x = torch.zeros(1, 1, n_s, dtype=dt("x"), device=device)
         self._cache = torch.zeros(
             2, n_l, 1, cap, n_s, dtype=dt("self_kv"), device=device
         )
         self._cross = torch.zeros(
             2, n_l, 1, self.n_audio_ctx, n_s, dtype=dt("cross_kv"), device=device
         )
-        self._mask_row = torch.zeros(1, cap + 1, dtype=dt("mask"), device=device)
-        self._hidden = torch.zeros(1, 1, n_s, dtype=dt("hidden"), device=device)
         self._new_kv = torch.zeros(
             2, n_l, 1, 1, n_s, dtype=dt("new_self_kv"), device=device
         )
@@ -512,47 +582,30 @@ class TextDecoderTRTKVGraph(nn.Module):
         # Device-resident loop state. These must be tensors, not Python ints:
         # a captured graph replays fixed instructions, so the step position and
         # the current token have to be values the kernels *read* at replay time
-        # rather than constants baked in at capture time.
-        self._pos = torch.zeros(1, dtype=torch.int64, device=device)
-        self._token = torch.zeros(1, 1, dtype=torch.int64, device=device)
-
-        # Row p is the additive mask for a token at absolute position p: cache
-        # slots 0..p-1 are live, slots p..C-1 are not yet written, and the
-        # appended new token (index C) is always live.
-        table = torch.full((cap, cap + 1), float("-inf"))
-        for p in range(cap):
-            table[p, :p] = 0.0
-        table[:, cap] = 0.0
-        self._mask_table = table.to(device=device, dtype=self._mask_row.dtype)
-
-        # A transposed *view*, not a copy: the matmul hands cuBLAS the
-        # transpose flag instead. ``.contiguous()`` here kept a second
-        # n_vocab x n_state table resident (50.6 MiB on base.en, the same size
-        # as the embedding itself) for no measurable speed gain.
-        weight = self.token_embedding.weight.to(device)
-        self._weight_t = torch.transpose(weight, 0, 1)
+        # rather than constants baked in at capture time. int64 because
+        # ``index_copy_`` takes nothing narrower for the cache scatter.
+        self._pos = torch.zeros(1, dtype=dt("pos"), device=device)
+        self._token = torch.zeros(1, 1, dtype=dt("token"), device=device)
+        # Separate from ``_token``: TensorRT cannot bind one buffer as both an
+        # input and an output, so the prediction is copied across after.
+        self._next_token = torch.zeros(1, 1, dtype=dt("next_token"), device=device)
         # Static, so the logits of the last replay can be read after it (the
         # stepwise prefill needs them for the no-speech check).
-        self._logits = torch.zeros(
-            1, 1, weight.shape[0], dtype=weight.dtype, device=device
-        )
+        n_vocab = self.token_embedding.weight.shape[0]
+        self._logits = torch.zeros(1, 1, n_vocab, dtype=dt("logits"), device=device)
 
         context = self.engines.step.context
-        _bind_tensor(context, "x", self._x, shape=True)
+        _bind_tensor(context, "token", self._token, shape=True)
+        _bind_tensor(context, "pos", self._pos, shape=True)
         _bind_tensor(context, "self_kv", self._cache, shape=True)
         _bind_tensor(context, "cross_kv", self._cross, shape=True)
-        _bind_tensor(context, "mask", self._mask_row, shape=True)
-        _bind_tensor(context, "hidden", self._hidden)
+        _bind_tensor(context, "next_token", self._next_token)
         _bind_tensor(context, "new_self_kv", self._new_kv)
+        _bind_tensor(context, "logits", self._logits)
         self._ready = True
 
     def _step_body(self) -> None:
         """One decode step, entirely in-place on the static buffers."""
-        torch.index_select(self._mask_table, 0, self._pos, out=self._mask_row)
-        emb = self.token_embedding(self._token)
-        pos_emb = self.positional_embedding.index_select(0, self._pos)
-        self._x.copy_(emb + pos_emb)
-
         stream = torch.cuda.current_stream().cuda_stream
         if not self.engines.step.context.execute_async_v3(stream):
             raise RuntimeError("TensorRT failed to enqueue the decoder step engine.")
@@ -561,10 +614,7 @@ class TextDecoderTRTKVGraph(nn.Module):
         # by a device-side index is what lets one captured graph serve every
         # position -- a Python slice would bake the offset in at capture time.
         self._cache.index_copy_(3, self._pos, self._new_kv)
-
-        hidden = self.ln(self._hidden)
-        torch.matmul(hidden.to(self._weight_t.dtype), self._weight_t, out=self._logits)
-        self._token.copy_(self._logits.argmax(dim=-1))
+        self._token.copy_(self._next_token)
         self._pos.add_(1)
 
     def _capture(self) -> None:
