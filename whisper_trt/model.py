@@ -38,7 +38,7 @@ import tempfile
 import time
 import wave
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -1783,6 +1783,40 @@ def get_model_filename(
     )
 
 
+def find_cached_workspaces_mb(
+    directory: str | os.PathLike[str],
+    name: str,
+    quant_mode: str,
+    decoder_mode: str | None = None,
+) -> list[int]:
+    """Return the workspaces of every engine cached for this configuration.
+
+    Largest first, the order to try them in (see find_cached_workspace_mb).
+    Empty when there is no matching engine or the directory cannot be read.
+    """
+    template = get_model_filename(name, quant_mode, decoder_mode, max_workspace_mb=0)
+    prefix, suffix = template.split("_ws0_", 1)
+    pattern = re.compile(re.escape(prefix) + r"_ws(\d+)_" + re.escape(suffix) + r"\Z")
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    found = []
+    for n in names:
+        m = pattern.match(n)
+        # Only regular files whose name is exactly what get_model_filename
+        # would produce for that budget: "ws04096" parses as 4096 but the
+        # caller would then look for "ws4096", and a directory with an
+        # engine's name would win the max and then fail to load.
+        if (
+            m
+            and str(int(m.group(1))) == m.group(1)
+            and os.path.isfile(os.path.join(directory, n))
+        ):
+            found.append(int(m.group(1)))
+    return sorted(found, reverse=True)
+
+
 def find_cached_workspace_mb(
     directory: str | os.PathLike[str],
     name: str,
@@ -1804,27 +1838,8 @@ def find_cached_workspace_mb(
         int | None: The cached engine's workspace in MiB, or None when there is
             no matching engine (or the directory cannot be read).
     """
-    template = get_model_filename(name, quant_mode, decoder_mode, max_workspace_mb=0)
-    prefix, suffix = template.split("_ws0_", 1)
-    pattern = re.compile(re.escape(prefix) + r"_ws(\d+)_" + re.escape(suffix) + r"\Z")
-    try:
-        names = os.listdir(directory)
-    except OSError:
-        return None
-    found = []
-    for n in names:
-        m = pattern.match(n)
-        # Only regular files whose name is exactly what get_model_filename
-        # would produce for that budget: "ws04096" parses as 4096 but the
-        # caller would then look for "ws4096", and a directory with an
-        # engine's name would win the max and then fail to load.
-        if (
-            m
-            and str(int(m.group(1))) == m.group(1)
-            and os.path.isfile(os.path.join(directory, n))
-        ):
-            found.append(int(m.group(1)))
-    return max(found) if found else None
+    found = find_cached_workspaces_mb(directory, name, quant_mode, decoder_mode)
+    return found[0] if found else None
 
 
 def _file_identity(path: str) -> tuple[int, int, int, int] | None:
@@ -1836,6 +1851,33 @@ def _file_identity(path: str) -> tuple[int, int, int, int] | None:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
+def _discard_unusable(
+    path: str, seen: tuple[int, int, int, int] | None, err: Exception
+) -> bool:
+    """Delete the unusable checkpoint at ``path`` if it is still the one read.
+
+    Engine checkpoints are multi-GB, so the dead copy is dropped rather than
+    renamed aside. Only when it is still the file this start read: another
+    process sharing the cache dir may already have published a replacement
+    (os.replace gives it a new inode), and deleting that would force a second
+    multi-GB build. missing_ok: that process may also have unlinked it.
+
+    Returns:
+        bool: False when another process replaced the file, which is then worth
+            loading; True when the dead copy was removed (or already gone).
+    """
+    if _file_identity(path) != seen:
+        logger.warning(
+            "Unusable TRT checkpoint at %s was replaced by another process: %s",
+            path,
+            err,
+        )
+        return False
+    logger.warning("Discarding unusable TRT checkpoint at %s: %s", path, err)
+    Path(path).unlink(missing_ok=True)
+    return True
+
+
 def load_trt_model(
     name: str,
     path: str | None = None,
@@ -1843,6 +1885,7 @@ def load_trt_model(
     verbose: bool = False,
     language: str = "auto",
     repair: bool | None = None,
+    fallbacks: Sequence[str] = (),
 ) -> WhisperTRT:
     """Load (or build and then load) a TensorRT Whisper model by name.
 
@@ -1852,6 +1895,10 @@ def load_trt_model(
             deleted and rebuilt. Defaults to True for the managed cache path
             (``path=None``) and False for a caller-supplied path, which may be
             a file this library does not own: pass True to opt in.
+        fallbacks: Other checkpoints of the same model (built with another
+            workspace budget) to try, in order, when the one at ``path`` is
+            unusable and ``repair`` is on, before paying for a rebuild. Each
+            one that is unusable too is discarded the same way.
     """
     logger.debug(
         "Loading TRT model '%s' with compute_type=%s (quant_mode=%s, fp16_mode=%s)",
@@ -1900,26 +1947,31 @@ def load_trt_model(
         # rather than dying on a cache we know is dead.
         if not (build and repair):
             raise
-        if _file_identity(path) == seen:
-            logger.warning("Rebuilding unusable TRT checkpoint at %s: %s", path, err)
-            # Engine checkpoints are multi-GB, so drop the dead copy rather
-            # than renaming it aside. Only when it is still the file this start
-            # read: another process sharing the cache dir may already have
-            # published a replacement (os.replace gives it a new inode), and
-            # deleting that would force a second multi-GB build.
-            # missing_ok: that process may also have unlinked the dead copy.
-            Path(path).unlink(missing_ok=True)
-        else:
-            logger.warning(
-                "Unusable TRT checkpoint at %s was replaced by another process; "
-                "loading the replacement: %s",
-                path,
-                err,
-            )
-        if not os.path.exists(path):
-            builder.build(path, verbose=verbose)
-            _reclaim_memory()
-        trt_model = builder.load(path)
+        trt_model = None
+        if _discard_unusable(path, seen, err):
+            # A checkpoint from another workspace budget is just as valid for
+            # this GPU and TensorRT version, and loading it costs seconds where
+            # a rebuild costs minutes and GBs of transient memory.
+            for alt in fallbacks:
+                alt_seen = _file_identity(alt)
+                if alt_seen is None:
+                    continue
+                try:
+                    trt_model = builder.load(alt)
+                except IncompatibleEngineError as alt_err:
+                    _discard_unusable(alt, alt_seen, alt_err)
+                    continue
+                except FileNotFoundError:
+                    # Another process sharing the cache dir discarded it.
+                    continue
+                logger.info("Loaded cached TRT checkpoint %s instead.", alt)
+                break
+        if trt_model is None:
+            if not os.path.exists(path):
+                logger.warning("Rebuilding TRT checkpoint at %s.", path)
+                builder.build(path, verbose=verbose)
+                _reclaim_memory()
+            trt_model = builder.load(path)
 
     # Transcribe one window of silence before handing the model back. This is
     # the only check that exercises all three engines end to end -- encoder,

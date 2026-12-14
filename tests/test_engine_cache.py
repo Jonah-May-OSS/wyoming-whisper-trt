@@ -164,12 +164,25 @@ def _cached_engine(tmp_path: Path) -> Path:
     return path
 
 
-def _load(path: Path, builder: _FakeBuilder, *, build: bool, repair: bool = True):
+def _load(
+    path: Path,
+    builder: _FakeBuilder,
+    *,
+    build: bool,
+    repair: bool = True,
+    fallbacks: tuple[Path, ...] = (),
+):
     """Invoke load_trt_model with the builder stubbed and warm-up disabled."""
     with patch.dict(
         "whisper_trt.model.MODEL_BUILDERS", {"base.en": builder}, clear=False
     ):
-        return load_trt_model("base.en", path=str(path), build=build, repair=repair)
+        return load_trt_model(
+            "base.en",
+            path=str(path),
+            build=build,
+            repair=repair,
+            fallbacks=[str(f) for f in fallbacks],
+        )
 
 
 class TestIncompatibleEngineRecovery:
@@ -198,6 +211,32 @@ class TestIncompatibleEngineRecovery:
             _load(cached_engine, builder, build=True, repair=False)
         assert builder.builds == 0
         assert cached_engine.read_bytes() == b"stale engine from another GPU"
+
+    def test_falls_back_to_another_cached_budget(self, cached_engine) -> None:
+        """A valid smaller-workspace engine is loaded instead of rebuilding."""
+        smaller = cached_engine.with_name(cached_engine.name.replace("ws1024", "ws512"))
+        smaller.write_bytes(b"engine")
+        builder = _FakeBuilder(cached_engine, fail_loads=1)
+        model = _load(cached_engine, builder, build=True, fallbacks=(smaller,))
+
+        assert model is not None
+        assert builder.builds == 0, "a usable cached engine needs no rebuild"
+        assert builder.loads == 2
+        assert not cached_engine.exists(), "the dead engine is discarded"
+        assert smaller.exists()
+
+    def test_rebuilds_when_every_fallback_is_unusable(self, cached_engine) -> None:
+        """Dead fallbacks are discarded too, then the chosen budget is rebuilt."""
+        smaller = cached_engine.with_name(cached_engine.name.replace("ws1024", "ws512"))
+        smaller.write_bytes(b"also stale")
+        missing = cached_engine.with_name(cached_engine.name.replace("ws1024", "ws256"))
+        builder = _FakeBuilder(cached_engine, fail_loads=2)
+        model = _load(cached_engine, builder, build=True, fallbacks=(missing, smaller))
+
+        assert model is not None
+        assert builder.builds == 1
+        assert not smaller.exists(), "an unusable fallback is discarded"
+        assert cached_engine.read_bytes() == b"engine"
 
     def test_does_not_retry_forever(self, cached_engine) -> None:
         """A rebuild that still won't deserialize surfaces rather than looping."""
@@ -257,6 +296,17 @@ def test_cached_workspace_ignores_other_configurations(tmp_path: Path) -> None:
     (tmp_path / _cached_name(1024, mode="float32")).touch()
     (tmp_path / (_cached_name(1024) + ".tmp")).touch()
     assert _find(tmp_path) is None
+
+
+def test_cached_workspaces_lists_every_budget_largest_first(tmp_path: Path) -> None:
+    """Startup tries each cached engine in turn before rebuilding."""
+    from whisper_trt import find_cached_workspaces_mb
+
+    for ws in (256, 1024, 512):
+        (tmp_path / _cached_name(ws)).touch()
+    with _cuda_available(True), _capability(8, 9), _trt_version("11.5.0.63"):
+        found = find_cached_workspaces_mb(tmp_path, "base.en", "float16", "kv_graph")
+    assert found == [1024, 512, 256]
 
 
 def test_cached_workspace_is_none_for_a_missing_directory(tmp_path: Path) -> None:
