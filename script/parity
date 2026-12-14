@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+# pylint: disable=import-outside-toplevel
+"""Compare two saved WhisperTRT checkpoints for transcript and latency parity.
+
+The parent process never imports torch, tensorrt, whisper or whisper_trt.  For
+every round and every checkpoint it spawns a child process (this same file with
+the hidden ``--single`` flag) that loads the engine, warms up and times each
+clip.  Results are collected as JSON, merged across rounds and printed as a
+fixed-width table.
+
+Example:
+    .venv/bin/python script/parity --ref old.pth --new new.pth
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+PROGRAM_DIR = Path(__file__).resolve().parent.parent
+
+DEFAULT_MODEL = "base.en"
+DEFAULT_LANGUAGE = "en"
+DEFAULT_RUNS = 20
+DEFAULT_ROUNDS = 2
+DEFAULT_CLIP = PROGRAM_DIR / "tests" / "turn_on_the_living_room_lamp.wav"
+CALIBRATION_DIR = PROGRAM_DIR / "whisper_trt" / "calibration"
+
+TABLE_HEADER = (
+    f"{'clip':<44}{'ref p50':>10}{'new p50':>10}{'delta%':>9}"
+    f"{'ref p90':>10}{'new p90':>10}  text"
+)
+
+
+@dataclass
+class SideResults:
+    """Merged results for one checkpoint across all rounds."""
+
+    texts: dict[str, str] = field(default_factory=dict)
+    deterministic: dict[str, bool] = field(default_factory=dict)
+    ms: dict[str, list[float]] = field(default_factory=dict)
+    load_s: list[float] = field(default_factory=list)
+    rss_mib: list[float] = field(default_factory=list)
+    hwm_mib: list[float] = field(default_factory=list)
+
+    def mean_load_s(self) -> float | None:
+        return statistics.fmean(self.load_s) if self.load_s else None
+
+    def max_rss(self) -> float | None:
+        return max(self.rss_mib) if self.rss_mib else None
+
+    def max_hwm(self) -> float | None:
+        return max(self.hwm_mib) if self.hwm_mib else None
+
+
+def _default_clips() -> list[Path]:
+    """Repo fixture clips: the lamp sample plus the calibration set."""
+    clips = [DEFAULT_CLIP]
+    clips.extend(sorted(CALIBRATION_DIR.glob("*.wav")))
+    return clips
+
+
+def _resolve_clips(args: argparse.Namespace) -> list[Path]:
+    """Build the ordered, de-duplicated clip list for this run."""
+    clips: list[Path] = []
+    if args.clips:
+        clips.extend(Path(c) for c in args.clips)
+    else:
+        clips.extend(_default_clips())
+    if args.eval_dir is not None:
+        extra = sorted(
+            [
+                *args.eval_dir.glob("*.wav"),
+                *args.eval_dir.glob("*.flac"),
+            ]
+        )
+        clips.extend(extra)
+
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for clip in clips:
+        resolved = clip.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        unique.append(clip)
+    return unique
+
+
+def _load_audio(path: Path) -> Any:
+    """Decode audio to mono float32 @ 16 kHz with ffmpeg (child only)."""
+    import numpy as np
+
+    out = subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-threads",
+            "0",
+            "-i",
+            str(path),
+            "-f",
+            "s16le",
+            "-ac",
+            "1",
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            "16000",
+            "-",
+        ],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ).stdout
+    return np.frombuffer(out, np.int16).astype(np.float32) / 32768.0
+
+
+def _meminfo() -> tuple[float | None, float | None]:
+    """Return (VmRSS, VmHWM) in MiB, or (None, None) when unavailable."""
+    try:
+        status = Path("/proc/self/status").read_text()
+    except OSError:
+        return None, None
+    rss: float | None = None
+    hwm: float | None = None
+    for line in status.splitlines():
+        if line.startswith("VmRSS:"):
+            rss = float(line.split()[1]) / 1024.0
+        elif line.startswith("VmHWM:"):
+            hwm = float(line.split()[1]) / 1024.0
+    return rss, hwm
+
+
+def _run_single(args: argparse.Namespace) -> int:
+    """Child mode: time one checkpoint over the given clips, write JSON."""
+    sys.path.insert(0, str(PROGRAM_DIR))
+    from whisper_trt.model import load_trt_model
+
+    runs = max(1, args.runs)
+
+    t0 = time.perf_counter()
+    model = load_trt_model(
+        args.model, path=args.single, build=False, language=args.language
+    )
+    load_s = time.perf_counter() - t0
+
+    clips: dict[str, Any] = {}
+    for clip in args.clips:
+        path = Path(clip)
+        audio = _load_audio(path)
+        model.transcribe(audio, language=args.language)
+        texts: list[str] = []
+        ms: list[float] = []
+        for _ in range(runs):
+            t = time.perf_counter()
+            result = model.transcribe(audio, language=args.language)
+            ms.append((time.perf_counter() - t) * 1000.0)
+            texts.append(result["text"].strip())
+        clips[path.name] = {
+            "text": texts[0],
+            "deterministic": len(set(texts)) == 1,
+            "ms": ms,
+        }
+
+    rss, hwm = _meminfo()
+    payload = {
+        "ckpt": str(args.single),
+        "load_s": load_s,
+        "rss_mib": rss,
+        "hwm_mib": hwm,
+        "clips": clips,
+    }
+    Path(args.out).write_text(json.dumps(payload, indent=2))
+    return 0
+
+
+def _run_child(
+    ckpt: Path,
+    clips: list[Path],
+    model: str,
+    language: str,
+    runs: int,
+    out: Path,
+) -> dict[str, Any]:
+    """Run one measurement child and return its JSON payload."""
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--single",
+        str(ckpt),
+        "--out",
+        str(out),
+        "--model",
+        model,
+        "--language",
+        language,
+        "--runs",
+        str(runs),
+        "--clips",
+        *[str(c) for c in clips],
+    ]
+    subprocess.run(cmd, check=True, cwd=PROGRAM_DIR)
+    return json.loads(Path(out).read_text())
+
+
+def _merge_round(side: SideResults, payload: dict[str, Any]) -> None:
+    """Fold one child payload into the running totals for a side."""
+    side.load_s.append(float(payload["load_s"]))
+    if payload.get("rss_mib") is not None:
+        side.rss_mib.append(float(payload["rss_mib"]))
+    if payload.get("hwm_mib") is not None:
+        side.hwm_mib.append(float(payload["hwm_mib"]))
+    for name, entry in payload["clips"].items():
+        side.ms.setdefault(name, []).extend(float(v) for v in entry["ms"])
+        text = str(entry["text"])
+        stable = bool(entry["deterministic"])
+        if name not in side.texts:
+            side.texts[name] = text
+            side.deterministic[name] = stable
+        else:
+            side.deterministic[name] = (
+                side.deterministic[name] and stable and side.texts[name] == text
+            )
+
+
+def _collect(
+    ckpts: tuple[Path, Path],
+    clips: list[Path],
+    model: str,
+    language: str,
+    runs: int,
+    rounds: int,
+) -> tuple[SideResults, SideResults]:
+    """Run ``rounds`` rounds, alternating ref then new (ABAB), and merge them."""
+    sides = (SideResults(), SideResults())
+    with tempfile.TemporaryDirectory() as tmp:
+        for i in range(rounds):
+            for j, (ckpt, side) in enumerate(zip(ckpts, sides, strict=True)):
+                out = Path(tmp) / f"round-{i}-{j}.json"
+                payload = _run_child(ckpt, clips, model, language, runs, out)
+                _merge_round(side, payload)
+    return sides
+
+
+def _p50(values: list[float]) -> float | None:
+    return statistics.median(values) if values else None
+
+
+def _p90(values: list[float]) -> float | None:
+    if not values:
+        return None
+    if len(values) < 2:
+        return float(values[0])
+    return float(statistics.quantiles(values, n=10)[8])
+
+
+def _delta_pct(ref: float | None, new: float | None) -> float | None:
+    if ref is None or new is None or ref == 0:
+        return None
+    return (new - ref) / ref * 100.0
+
+
+def _fmt(value: float | None, width: int, digits: int = 1) -> str:
+    if value is None:
+        return "-"
+    return f"{value:.{digits}f}".rjust(width)
+
+
+def _print_table(names: list[str], ref: SideResults, new: SideResults) -> None:
+    print(TABLE_HEADER)
+    print("-" * len(TABLE_HEADER))
+    for name in names:
+        ref_ms = ref.ms.get(name, [])
+        new_ms = new.ms.get(name, [])
+        r50, n50 = _p50(ref_ms), _p50(new_ms)
+        r90, n90 = _p90(ref_ms), _p90(new_ms)
+        delta = _delta_pct(r50, n50)
+        match = ref.texts.get(name) == new.texts.get(name)
+        print(
+            f"{name:<44}"
+            f"{_fmt(r50, 10)}{_fmt(n50, 10)}{_fmt(delta, 9)}"
+            f"{_fmt(r90, 10)}{_fmt(n90, 10)}"
+            f"  {'ok' if match else 'DIFF'}"
+        )
+        if not match:
+            print(f"  ref: {ref.texts.get(name, '')!r}")
+            print(f"  new: {new.texts.get(name, '')!r}")
+
+
+def _print_totals(ref: SideResults, new: SideResults) -> tuple[float, float, float]:
+    ref_total = sum(v for v in (_p50(m) for m in ref.ms.values()) if v is not None)
+    new_total = sum(v for v in (_p50(m) for m in new.ms.values()) if v is not None)
+    delta = _delta_pct(ref_total, new_total) or 0.0
+    print()
+    print(
+        f"totals p50: ref {ref_total:.1f} ms | new {new_total:.1f} ms | "
+        f"delta {delta:+.1f}%"
+    )
+    print(
+        f"load_s:     ref {_fmt(ref.mean_load_s(), 0, 3)} | "
+        f"new {_fmt(new.mean_load_s(), 0, 3)}"
+    )
+    print(
+        f"rss MiB:    ref {_fmt(ref.max_rss(), 0)} | new {_fmt(new.max_rss(), 0)} | "
+        f"hwm MiB: ref {_fmt(ref.max_hwm(), 0)} | new {_fmt(new.max_hwm(), 0)}"
+    )
+    return ref_total, new_total, delta
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Compare two WhisperTRT checkpoints for parity.",
+    )
+    parser.add_argument("--ref", type=Path, help="reference checkpoint")
+    parser.add_argument("--new", type=Path, help="candidate checkpoint")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help="model name")
+    parser.add_argument("--language", default=DEFAULT_LANGUAGE, help="language code")
+    parser.add_argument(
+        "--clips",
+        type=Path,
+        nargs="+",
+        default=None,
+        help="audio files (default: repo fixtures)",
+    )
+    parser.add_argument(
+        "--eval-dir",
+        type=Path,
+        default=None,
+        help="extra directory of *.wav / *.flac clips",
+    )
+    parser.add_argument("--runs", type=int, default=DEFAULT_RUNS, help="timed runs")
+    parser.add_argument(
+        "--rounds", type=int, default=DEFAULT_ROUNDS, help="ABAB rounds"
+    )
+    parser.add_argument(
+        "--max-slowdown-pct",
+        type=float,
+        default=None,
+        help="fail if new total p50 exceeds ref by more than this percent",
+    )
+    parser.add_argument(
+        "--json", type=Path, default=None, dest="json_out", help="write full results"
+    )
+    parser.add_argument("--single", type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--out", type=Path, default=None, help=argparse.SUPPRESS)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+
+    if args.single is not None:
+        if args.out is None:
+            print("--single requires --out", file=sys.stderr)
+            return 2
+        return _run_single(args)
+
+    if args.ref is None or args.new is None:
+        print("--ref and --new are required", file=sys.stderr)
+        return 2
+
+    clips = [c.resolve() for c in _resolve_clips(args)]
+    missing = [str(c) for c in clips if not Path(c).exists()]
+    if missing:
+        print(f"missing clips: {', '.join(missing)}", file=sys.stderr)
+        return 2
+
+    ref, new = _collect(
+        (args.ref, args.new), clips, args.model, args.language, args.runs, args.rounds
+    )
+
+    names = list(ref.texts)
+    for name in new.texts:
+        if name not in names:
+            names.append(name)
+
+    _print_table(names, ref, new)
+    ref_total, new_total, delta = _print_totals(ref, new)
+
+    if args.json_out is not None:
+        args.json_out.write_text(
+            json.dumps(
+                {
+                    "model": args.model,
+                    "language": args.language,
+                    "runs": args.runs,
+                    "rounds": args.rounds,
+                    "clips": [str(c) for c in clips],
+                    "ref": ref.__dict__,
+                    "new": new.__dict__,
+                    "totals_p50_ms": {
+                        "ref": ref_total,
+                        "new": new_total,
+                        "delta_pct": delta,
+                    },
+                },
+                indent=2,
+            )
+        )
+
+    reasons: list[str] = []
+    for name in names:
+        if ref.texts.get(name) != new.texts.get(name):
+            reasons.append(f"text differs: {name}")
+    for side_name, side in (("ref", ref), ("new", new)):
+        for name in names:
+            if name in side.deterministic and not side.deterministic[name]:
+                reasons.append(f"{side_name} nondeterministic: {name}")
+    if args.max_slowdown_pct is not None and delta > args.max_slowdown_pct:
+        reasons.append(f"slowdown {delta:+.1f}% > {args.max_slowdown_pct:.1f}%")
+
+    if reasons:
+        print(f"PARITY FAIL: {'; '.join(reasons)}")
+        return 1
+    print("PARITY OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

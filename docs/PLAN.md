@@ -13,15 +13,16 @@ savings below are measured on the real images.
 freed is room for a larger model, which matters most on unified-memory Jetson.
 
 **Out of scope:**
-- Rewriting the server in Go/Rust (measured earlier: the Python server is not the
-  bottleneck; revisit only after this lands).
+- Rewriting the server in Go/Rust *before* the torch-free runtime lands (measured
+  earlier: the Python server is not the bottleneck today). Phase 6 measures it
+  again on the slimmed stack; a port is only planned if those numbers justify it.
 - Changing model quality, decoding strategy (greedy stays greedy) or the Wyoming
   protocol surface.
 - Jetson/iGPU getting the *lean* runtime (JetPack ships its own TensorRT; see
   Phase 5, which only makes it torch-free if JetPack allows it).
 - Deleting the stale engine files on the lab PVC (separate, needs explicit OK).
 
-**Status:** Phase 1 of 5 — in progress (approved 2026-12-14)
+**Status:** Phase 1 of 6 — in progress (approved 2026-12-14)
 
 ### Baseline and measured potential (lab k3s pod, 12 GB sm89 GPU, TRT 11.5.0.63, base.en kv_graph fp16, 2026-12-14)
 
@@ -81,11 +82,19 @@ Transcripts are unchanged and step latency is no worse. Check:
 
 ### Tasks
 
-- [ ] **T1 — Parity + latency harness**
+- [x] **T1 — Parity + latency harness**
   Changes: `script/parity.py` (new): load two checkpoints, transcribe the fixture
   clips (resampling correctly — the lamp clip is not 16 kHz), diff texts, report
   per-engine and per-transcribe p50/p90 · Check: run it live-vs-live on the pod →
   identical, two runs agree within noise · Depends on: —
+  > **Summary:** `script/parity` (extensionless, like the other scripts). Each checkpoint
+  > runs in its own child process, ref/new alternated per round; audio is decoded by
+  > ffmpeg to 16 kHz mono (no whisper/torch), so it keeps working in Phase 2. Exits 1 on
+  > any text diff, nondeterminism, or `--max-slowdown-pct` breach. Live-vs-live on the pod
+  > (4 clips × 20 runs × 2 rounds): all texts identical, the lamp clip now reads
+  > correctly, p50 deltas −0.6…+1.6 %, total +0.4 %. Not done: per-engine timings (only
+  > per-transcribe) and VRAM (child pids aren't visible to nvidia-smi in the container);
+  > T2 adds a per-engine step timing if the transcribe total is too coarse for the +3 % gate.
 - [ ] **T2 — Fold embed + LN + logits + argmax into the step engine**
   Changes: the step module wrapped for export in `whisper_trt/model.py` /
   `_decoder.py`; inputs `token_id:int32[1,1]`, `pos:int32[1]`, `self_kv`, `cross_kv`;
@@ -228,6 +237,39 @@ image or stage. Check: parity on the Jetson + RSS before/after.
 
 **Decide:** whether to start this before Phase 4 closes (it shares T1–T2 of Phase 4).
 Recommend after, so the x86 path is proven first.
+
+### Close recap
+
+---
+
+## Phase 6: Rust/Go vs Python benchmark on the slimmed stack
+
+**Milestone:** a written comparison (in `docs/benchmarks/`) of the torch-free Python
+runtime against a minimal Rust and/or Go prototype driving the *same* engines on
+the lab pod, giving raw numbers and % for: end-to-end transcribe p50/p99, host
+time per decode step, CPU %, RSS, startup to ready, and image size. Check: the
+prototype passes `script/parity` against the Python runtime (identical text) and
+the benchmark script reproduces the table.
+
+**Decide:**
+- **Rust or Go (or both).** TensorRT has only a C++ API, so either needs a thin C
+  shim (Rust via `cxx`/bindgen, Go via cgo). Recommend: measure the Python host
+  overhead first (T1); prototype in Rust only if that overhead is a material share
+  of latency, since the cgo per-call cost (~tens of ns to 100+ ns) eats into the very
+  savings being measured.
+- **What to prototype.** Recommend the hot path only (mel → encoder → decode loop
+  → detokenize, plus a bare Wyoming TCP handler), not the full server.
+
+### Tasks
+
+- [ ] **T1 — Profile the Python host path** on the Phase 3 runtime: per-step
+  Python/ctypes overhead vs GPU time (py-spy + CUDA events), mel and tokenizer
+  cost, Wyoming handler overhead, idle RSS/CPU. Gives the upper bound any port
+  could save.
+- [ ] **T2 — Prototype** (language per the decision) against the shipped engines
+  and `manifest.json`.
+- [ ] **T3 — Benchmark** both under the same clips/runs, ABAB order, and write the
+  comparison with a go/no-go recommendation.
 
 ### Close recap
 
