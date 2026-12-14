@@ -667,26 +667,14 @@ class WhisperTRT(nn.Module):
 
         cross_kv = decoder.compute_cross_kv(request.audio_features)
         prompt_ids = request.out_tokens[0, : request.prompt_len].tolist()
-        if decoder.engines.prefill is None:
-            # Stepwise prefill leaves the cache primed and the next token on
-            # the device, so there is no begin() to call. It also keeps the
-            # logits at the sot token, which is all the no-speech check needs.
-            logits = decoder.prefill_by_steps(prompt_ids, cross_kv)
-            if self._is_no_speech(
-                tokenizer, decoder.first_logits, request.no_speech_threshold
-            ):
-                return "", [], time.perf_counter() - decode_start
-            next_token_id = int(logits.argmax(dim=-1)[0, -1].item())
-        else:
-            # One pass yields both the first token and the logits at sot
-            # (row 0 of a causal pass equals a prefill of sot alone).
-            primed = decoder.prefill(prompt_ids, cross_kv)
-            if self._is_no_speech(
-                tokenizer, primed.sot_logits, request.no_speech_threshold
-            ):
-                return "", [], time.perf_counter() - decode_start
-            next_token_id = primed.next_token
-            decoder.begin(cross_kv, primed.self_kv, request.prompt_len, next_token_id)
+        # One pass (or one step per prompt token) yields the first token and
+        # the logits at sot, where the no-speech check reads.
+        primed = decoder.prime(prompt_ids, cross_kv)
+        if self._is_no_speech(
+            tokenizer, primed.sot_logits, request.no_speech_threshold
+        ):
+            return "", [], time.perf_counter() - decode_start
+        next_token_id = primed.next_token
 
         # Pipelined: the step that predicts the next token is queued before
         # the host reads the current one, so the GPU never idles while Python
@@ -1652,9 +1640,15 @@ class WhisperTRTBuilder:
             "whisper_trt_version": __version__,
             "dims": asdict(base.dims),
             "decoder_mode": cls.effective_decoder_mode(),
-            "text_decoder_extra_state": cls.get_text_decoder_extra_state(base),
             "audio_encoder_extra_state": cls.get_audio_encoder_extra_state(base),
         }
+        if checkpoint["decoder_mode"] != "kv_graph":
+            # The graph decoder's engines embed tokens and project logits
+            # themselves; only the kv and simple decoders still do that math
+            # in torch and need the tables (~52 MB pickled on base.en).
+            checkpoint["text_decoder_extra_state"] = cls.get_text_decoder_extra_state(
+                base
+            )
         del base
         _reclaim_memory()
         checkpoint.update(cls._build_decoder_engines())
@@ -1740,12 +1734,13 @@ class WhisperTRTBuilder:
         device_memory: Any = None,
     ) -> TextDecoderTRTKV | TextDecoderTRTKVGraph | TextDecoderTRT:
         """Construct the runtime text decoder matching the checkpoint's mode."""
-        state = cls._load_text_decoder_state(checkpoint, dims)
         if checkpoint.get("decoder_mode") == "simple":
             engine = _load_engine_module(
                 checkpoint, "text_decoder_engine", "text_decoder", device_memory
             )
-            return TextDecoderTRT(engine, state)
+            return TextDecoderTRT(
+                engine, cls._load_text_decoder_state(checkpoint, dims)
+            )
 
         cross_kv_engine = _load_engine_module(
             checkpoint, "cross_kv_engine", "cross_kv", device_memory
@@ -1769,7 +1764,6 @@ class WhisperTRTBuilder:
                     prefill=prefill_engine,
                     step=graph_step_engine,
                 ),
-                state,
                 dims,
             )
         step_engine = _load_engine_module(
@@ -1781,7 +1775,7 @@ class WhisperTRTBuilder:
                 prefill=prefill_engine,
                 step=step_engine,
             ),
-            state,
+            cls._load_text_decoder_state(checkpoint, dims),
             dims,
         )
 
@@ -1943,9 +1937,11 @@ MODEL_BUILDERS = {
 # the fixed-capacity CUDA-graph step engine taking a token id and returning the
 # next one (kvgraph1 took and returned hidden states). kv5/kvgraph3 replaced
 # kv4/kvgraph2 when the prefill engine switched from hidden states to token
-# ids in, first token and sot logits out. Pre-schema engines used no tag, so
-# those files remain on disk untouched.
-_ENGINE_SCHEMA = {"kv": "kv5", "simple": "simple1", "kv_graph": "kvgraph3"}
+# ids in, first token and sot logits out. kvgraph4 replaced kvgraph3 when the
+# graph checkpoint stopped carrying the torch embedding/LN tables
+# (``text_decoder_extra_state``), which its engines never read. Pre-schema
+# engines used no tag, so those files remain on disk untouched.
+_ENGINE_SCHEMA = {"kv": "kv5", "simple": "simple1", "kv_graph": "kvgraph4"}
 
 
 def get_model_filename(

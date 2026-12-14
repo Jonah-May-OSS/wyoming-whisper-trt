@@ -54,7 +54,7 @@ class DecoderEngines:
 
     ``prefill`` may be ``None`` for the CUDA-graph decoder, which can prime the
     cache by stepping through the prompt instead (see
-    ``TextDecoderTRTKVGraph.prefill_by_steps``).
+    ``TextDecoderTRTKVGraph.prime``).
     """
 
     cross_kv: Any
@@ -585,7 +585,9 @@ class TextDecoderTRTKVGraph(nn.Module):
     """KV-cached decoder whose per-token step runs from a captured CUDA graph.
 
     Shares the cross-K/V and prefill engines with :class:`TextDecoderTRTKV`;
-    only the per-token step differs. Every buffer the step touches is allocated
+    only the per-token step differs. Both its engines take token ids and return
+    token ids and logits, so it keeps no torch copy of the embedding, positional
+    table or final LayerNorm. Every buffer the step touches is allocated
     once and never moves, so the whole chain -- token embedding, positional
     embedding, the TensorRT enqueue, the cache scatter, the output projection
     and the argmax -- is captured into a single CUDA graph and replayed per
@@ -616,15 +618,12 @@ class TextDecoderTRTKVGraph(nn.Module):
     def __init__(
         self,
         engines: DecoderEngines,
-        state: TextDecoderState,
         dims: ModelDimensions,
         capacity: int | None = None,
     ) -> None:
         super().__init__()
         self.engines = engines
-        self.token_embedding = state.token_embedding
-        self.positional_embedding = state.positional_embedding
-        self.ln = state.ln
+        self.n_vocab = dims.n_vocab
         self.n_layers = dims.n_text_layer
         self.n_state = dims.n_text_state
         self.n_audio_ctx = dims.n_audio_ctx
@@ -638,8 +637,6 @@ class TextDecoderTRTKVGraph(nn.Module):
         # Whether the cross-K/V engine can write into ``_cross`` directly;
         # decided on first use, once the engine and the buffer can be compared.
         self._cross_in_place: bool | None = None
-        # Set by prefill_by_steps: logits after the first prompt token.
-        self.first_logits: Tensor | None = None
 
     # -- setup ---------------------------------------------------------------
     def _allocate(self, device: torch.device) -> None:
@@ -679,8 +676,9 @@ class TextDecoderTRTKVGraph(nn.Module):
         self._next_token = torch.zeros(1, 1, dtype=dt("next_token"), device=device)
         # Static, so the logits of the last replay can be read after it (the
         # stepwise prefill needs them for the no-speech check).
-        n_vocab = self.token_embedding.weight.shape[0]
-        self._logits = torch.zeros(1, 1, n_vocab, dtype=dt("logits"), device=device)
+        self._logits = torch.zeros(
+            1, 1, self.n_vocab, dtype=dt("logits"), device=device
+        )
 
         context = self.engines.step.context
         _bind_tensor(context, "token", self._token, shape=True)
@@ -774,6 +772,20 @@ class TextDecoderTRTKVGraph(nn.Module):
         return _run_prefill(self.engines.prefill, prompt_ids, cross_kv)
 
     @torch.no_grad()
+    def prime(self, prompt_ids: list[int], cross_kv: Tensor) -> PrefillResult:
+        """Prime the cache from the prompt and leave the decoder ready to step.
+
+        Uses the prefill engine when one is loaded (one pass, then ``begin``),
+        otherwise steps through the prompt with the step engine. Either way
+        the device-side token is the first generated token on return.
+        """
+        if self.engines.prefill is None:
+            return self.prefill_by_steps(prompt_ids, cross_kv)
+        primed = self.prefill(prompt_ids, cross_kv)
+        self.begin(cross_kv, primed.self_kv, len(prompt_ids), primed.next_token)
+        return primed
+
+    @torch.no_grad()
     def begin(
         self, cross_kv: Tensor, prompt_kv: Tensor, prompt_len: int, first_token: int
     ) -> None:
@@ -796,7 +808,9 @@ class TextDecoderTRTKVGraph(nn.Module):
         self._reset_pending()
 
     @torch.no_grad()
-    def prefill_by_steps(self, prompt_ids: list[int], cross_kv: Tensor) -> Tensor:
+    def prefill_by_steps(
+        self, prompt_ids: list[int], cross_kv: Tensor
+    ) -> PrefillResult:
         """Prime the cache by running the prompt through the step engine.
 
         Replaces the prefill engine, which carries a second copy of every
@@ -805,10 +819,10 @@ class TextDecoderTRTKVGraph(nn.Module):
         tokens (sot, language, task, notimestamps), so a few graph replays cost
         about what one prefill enqueue does.
 
-        Returns the logits at the last prompt position, shaped ``[1, 1,
-        n_vocab]`` like ``prefill``'s last row. On return the decoder is ready
-        to ``step()``: the cache holds the prompt and the device-side token is
-        already the argmax of those logits.
+        Returns the same fields as ``prefill``; ``self_kv`` is a view of the
+        static cache. On return the decoder is ready to ``step()``: the cache
+        holds the prompt and the device-side token is already the argmax of
+        the last logits, which is read back as ``next_token``.
         """
         if not prompt_ids:
             raise ValueError("prefill_by_steps needs at least one prompt token.")
@@ -817,7 +831,7 @@ class TextDecoderTRTKVGraph(nn.Module):
             self._cross.copy_(cross_kv)
         self._cache.zero_()
         self._pos.zero_()
-        self.first_logits = None
+        sot_logits: Tensor | None = None
         for i, token in enumerate(prompt_ids):
             self._token.fill_(token)
             if self._graph is not None:
@@ -828,10 +842,16 @@ class TextDecoderTRTKVGraph(nn.Module):
                 # Logits at the first prompt token (``<|startoftranscript|>``):
                 # where Whisper reads the no-speech probability.
                 # A copy: the next replay overwrites ``_logits`` in place.
-                self.first_logits = self._logits.to(torch.float32, copy=True)
+                sot_logits = self._logits.to(torch.float32, copy=True)
         self._host_pos = len(prompt_ids)
         self._reset_pending()
-        return self._logits.float()
+        assert sot_logits is not None
+        return PrefillResult(
+            int(self._token.reshape(-1)[0].item()),
+            self._logits.float(),
+            sot_logits,
+            self._cache[:, :, :, : len(prompt_ids), :],
+        )
 
     def _ensure_graph(self, device: torch.device) -> None:
         """Allocate the static buffers and capture the step graph on first use.

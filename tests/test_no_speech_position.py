@@ -111,42 +111,33 @@ class TestDynamicKV:
 
 
 class _FakeGraph(_FakeKV):
-    """CUDA-graph decoder, with or without a prefill engine."""
+    """CUDA-graph decoder: ``prime`` prefills and readies the step graph."""
 
-    def __init__(
-        self, sot_logits: torch.Tensor, last: torch.Tensor, prefill_engine: bool
-    ) -> None:
+    def __init__(self, sot_logits: torch.Tensor, last: torch.Tensor) -> None:
         super().__init__(sot_logits, last)
-        self.engines = type("E", (), {"prefill": object() if prefill_engine else None})
-        self.first_logits: torch.Tensor | None = None
-        self.began = False
+        self.primed = 0
 
-    def prefill_by_steps(self, ids: list[int], cross_kv: torch.Tensor) -> Any:
-        self.prefills.append(list(ids))
-        self.first_logits = self.sot_logits
-        return self.last
-
-    def begin(self, *args: Any) -> None:
-        self.began = True
+    def prime(self, ids: list[int], cross_kv: torch.Tensor) -> PrefillResult:
+        self.primed += 1
+        return self.prefill(ids, cross_kv)
 
 
 class TestGraph:
-    @pytest.mark.parametrize("prefill_engine", [True, False])
-    def test_silence_at_sot_is_suppressed(self, prefill_engine: bool) -> None:
-        decoder = _FakeGraph(SILENT, SPEECH, prefill_engine)
+    def test_silence_at_sot_is_suppressed(self) -> None:
+        decoder = _FakeGraph(SILENT, SPEECH)
         text, _, _ = _model(decoder)._decode_sequence_kv_graph(_Tok(), _request(0.6))
         assert text == ""
-        assert not decoder.began
         assert decoder.prefills == [[SOT, LANG]]
+        assert decoder.primed == 1
 
     def test_speech_at_sot_prefills_the_whole_prompt_once(self) -> None:
-        decoder = _FakeGraph(SPEECH, SPEECH, prefill_engine=True)
+        decoder = _FakeGraph(SPEECH, SPEECH)
         _model(decoder)._decode_sequence_kv_graph(_Tok(), _request(0.6))
         assert decoder.prefills == [[SOT, LANG]]
-        assert decoder.began
+        assert decoder.primed == 1
 
     def test_disabled_check_costs_no_extra_prefill(self) -> None:
-        decoder = _FakeGraph(SILENT, SPEECH, prefill_engine=True)
+        decoder = _FakeGraph(SILENT, SPEECH)
         _model(decoder)._decode_sequence_kv_graph(_Tok(), _request(None))
         assert decoder.prefills == [[SOT, LANG]]
 

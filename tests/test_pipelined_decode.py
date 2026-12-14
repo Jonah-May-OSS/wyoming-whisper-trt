@@ -13,7 +13,7 @@ import pytest
 import torch
 from torch import nn
 
-from whisper_trt._decoder import TextDecoderTRTKVGraph
+from whisper_trt._decoder import PrefillResult, TextDecoderTRTKVGraph
 from whisper_trt.model import DecodeRequest, WhisperTRT
 
 # Real vocabularies put every marker at or above eot; _decode_tokens relies on it.
@@ -56,10 +56,10 @@ class _ScriptedDecoder(TextDecoderTRTKVGraph):
     def prefill_by_steps(self, ids: list[int], cross_kv: torch.Tensor) -> Any:
         self._host_pos = len(ids)
         self._reset_pending()
+        self._token.fill_(self.first)
         logits = torch.zeros(1, 1, VOCAB)
         logits[0, 0, self.first] = 10.0
-        self.first_logits = logits
-        return logits
+        return PrefillResult(self.first, logits, logits, torch.zeros(1))
 
 
 def _model(decoder: Any) -> WhisperTRT:

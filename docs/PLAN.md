@@ -75,7 +75,7 @@ Transcripts are unchanged and step latency is no worse. Check:
   `argmax`, `pos += 1` in torch, all captured — `whisper_trt/_decoder.py:556-568`;
   capture `whisper_trt/_decoder.py:570-584`.
 - Decoder non-engine state (embedding, positional, `ln`, mask) loaded from
-  `text_decoder_extra_state` — `whisper_trt/model.py:1713-1733`.
+  `text_decoder_extra_state` — `whisper_trt/model.py:1713-1733` (kv/simple only since T4).
 - Engine builders (torch2trt, `use_onnx=True`) — `whisper_trt/model.py:1273-1519`.
 - Decode loops that consume logits — `whisper_trt/model.py:688-727` (graph),
   `760-767` (simple), `813-829` (kv); no-speech gate `1014-1015`.
@@ -127,10 +127,19 @@ Transcripts are unchanged and step latency is no worse. Check:
   > the embedding: prefill engine 44.9 → 96.0 MB; ckpt 336.7 → 420.2 MB (+83.5, +24.8%;
   > engine blobs pickle at ~1.56× their size, a Phase 2 converter item); VRAM 550 → 594
   > MiB graph (+44, +8.0%), 500 → 532 kv (+32, +6.4%).
-- [ ] **T4 — Simplify decode loops and drop torch math from them**
+- [x] **T4 — Simplify decode loops and drop torch math from them**
   Changes: `whisper_trt/model.py` decode loops, `_decoder.py` graph decoder;
   remove `text_decoder_extra_state` from new checkpoints (bump version) ·
   Check: `uv run pytest tests -q`; parity identical · Depends on: T3
+  > **Summary:** `TextDecoderTRTKVGraph.prime()` is the one prefill entry (engine, or the
+  > step-by-step fallback when a checkpoint has no prefill engine); the graph decoder holds
+  > no torch embedding/LN/state, and graph checkpoints (tag `kvgraph4`, so graph engines
+  > rebuild on first start) no longer carry `text_decoder_extra_state`. A/B on glados-02:
+  > texts and no-speech gate identical (graph); ckpt 420.2 → 367.9 MB (−52.3, −12.4%);
+  > VRAM graph 594 → 492 MiB (−102, −17.2%; torch alloc 152.6 → 49.7); p50 69.18 → 69.25
+  > ms (noise). kv/simple unchanged (still carry the extra state, see T5); one kv clip
+  > first read "Liam" vs "Leo", traced to TensorRT tactic nondeterminism (rebuilds of both
+  > REF and T4 matched REF exactly). pytest: same results as REF.
 - [ ] **T5 — Decide simple/kv (non-graph) modes**
   Changes: either port them to the new engines or retire them (they exist as
   fallbacks) · Check: chosen modes pass parity · Depends on: T4

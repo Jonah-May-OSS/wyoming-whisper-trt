@@ -10,7 +10,7 @@ import pytest
 import torch
 from torch import nn
 
-from whisper_trt._decoder import TextDecoderTRTKVGraph
+from whisper_trt._decoder import DecoderEngines, PrefillResult, TextDecoderTRTKVGraph
 from whisper_trt.model import WhisperTRTBuilder, get_model_filename
 
 
@@ -311,24 +311,26 @@ class TestPrefillBySteps:
         if graph is not None:
             graph.decoder = decoder
         decoder._pos.fill_(5)  # stale state from a previous utterance
-        logits = decoder.prefill_by_steps([3, 1, 4], torch.zeros(2, 1, 1, 3, 4))
+        result = decoder.prefill_by_steps([3, 1, 4], torch.zeros(2, 1, 1, 3, 4))
         assert decoder.seen == [(3, 0), (1, 1), (4, 2)]
         if graph is not None:
             assert graph.replays == 3
         # Logits of the last prompt token, as float, shaped like prefill's row.
-        assert logits.dtype == torch.float32
-        assert logits.shape == (1, 1, 16)
-        assert int(logits.argmax(dim=-1)[0, -1]) == 5
+        assert result.logits.dtype == torch.float32
+        assert result.logits.shape == (1, 1, 16)
+        assert int(result.logits.argmax(dim=-1)[0, -1]) == 5
+        # The next token is the one the step left on the device.
+        assert result.next_token == 5
+        assert result.self_kv.shape[3] == 3
         # Ready to step: position and host counter follow the prompt.
         assert decoder._host_pos == 3
         assert int(decoder._pos.item()) == 3
 
     def test_keeps_a_copy_of_the_sot_logits(self) -> None:
         decoder = _StubPrefillDecoder()
-        decoder.prefill_by_steps([3, 1, 4], torch.zeros(2, 1, 1, 3, 4))
+        result = decoder.prefill_by_steps([3, 1, 4], torch.zeros(2, 1, 1, 3, 4))
         # The stub's logits peak at token + 1: the first token (sot) was 3.
-        first = decoder.first_logits
-        assert first is not None
+        first = result.sot_logits
         assert first.dtype == torch.float32
         assert first.shape == (1, 1, 16)
         assert int(first.argmax(dim=-1)[0, -1]) == 4
@@ -349,6 +351,39 @@ class TestPrefillBySteps:
     def test_an_empty_prompt_is_an_error(self) -> None:
         with pytest.raises(ValueError, match="prompt token"):
             _StubPrefillDecoder().prefill_by_steps([], torch.zeros(2, 1, 1, 3, 4))
+
+
+class TestPrime:
+    """``prime`` hides whether a prefill engine or the step engine primes."""
+
+    def test_without_a_prefill_engine_it_steps_through_the_prompt(self) -> None:
+        decoder = _StubPrefillDecoder()
+        decoder.engines = DecoderEngines(cross_kv=None, prefill=None, step=None)
+        result = decoder.prime([3, 1, 4], torch.zeros(2, 1, 1, 3, 4))
+        assert decoder.seen == [(3, 0), (1, 1), (4, 2)]
+        assert result.next_token == 5
+        assert decoder._host_pos == 3
+
+    def test_with_a_prefill_engine_it_prefills_then_begins(self, monkeypatch) -> None:
+        decoder = _StubPrefillDecoder()
+        decoder.engines = DecoderEngines(cross_kv=None, prefill=object(), step=None)
+        primed = PrefillResult(7, torch.zeros(1), torch.zeros(1), torch.ones(1))
+        calls: list[tuple] = []
+        monkeypatch.setattr(
+            decoder,
+            "prefill",
+            lambda ids, cross: calls.append(("prefill", ids)) or primed,
+        )
+        monkeypatch.setattr(
+            decoder,
+            "begin",
+            lambda cross, kv, n, tok: calls.append(
+                ("begin", kv is primed.self_kv, n, tok)
+            ),
+        )
+        assert decoder.prime([3, 1], torch.zeros(1)) is primed
+        assert calls == [("prefill", [3, 1]), ("begin", True, 2, 7)]
+        assert decoder.seen == []
 
 
 class TestPrefillEngineLoading:
@@ -402,6 +437,6 @@ class TestPrefillEngineLoading:
         assert decoder.engines.prefill is not None
 
 
-def _capture_init(self, engines, state, dims) -> None:
+def _capture_init(self, engines, *args) -> None:
     nn.Module.__init__(self)
     self.engines = engines
