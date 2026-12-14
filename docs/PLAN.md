@@ -156,6 +156,23 @@ Transcripts are unchanged and step latency is no worse. Check:
 
 ### Close recap
 
+Closed 2026-12-14. The decoder engines now run the whole decode step: they take
+token ids and a position and return the next token, so the Python loop does no torch
+math per token. Against the pre-Phase-1 build on the lab RTX 3050 (base.en), every
+fixture clip transcribes identically. At fp16, the production setting, step time fell
+6.9% (summed p50 over four clips, 76.6 → 71.3 ms). At fp32 it rose 2.3%, inside the
+3% limit. Memory once loaded fell 91 MiB (−5.8%), but the peak while loading rose
+389 MiB (+25%) because more engines are read in at once; that moves to Phase 2, whose
+new checkpoint format can stream engines. Beyond the plan, the old simple and non-graph
+decoders were retired (about 550 lines). One engine set now serves every mode,
+`--no-cuda-graphs` included, and old cached engines rebuild by themselves on first start.
+
+Milestone check (2026-12-14, glados-02): pytest 173 passed, 1 skipped. `script/parity`
+gave PARITY OK on fp16 and fp32 pairs. Two lessons for later parity runs. Each side
+must run from its own code tree, because new code refuses old checkpoints. The
+baseline also has to be built at the same precision: `WhisperTRTBuilder.fp16_mode`
+defaults to False, and mixing fp32 with fp16 changed one word ("Liam"/"Leo").
+
 ---
 
 ## Phase 2: Torch-free inference runtime
@@ -199,8 +216,15 @@ whole-process RSS and VRAM recorded vs Phase 1.
 
 ### Tasks
 
+- [ ] **T0 — Two-tree parity** (`script/parity`): `--ref-tree`/`--new-tree` so each
+  checkpoint's child runs from its own checkout (and its own `PYTHONPATH`), since new
+  code can't read the old format. The Phase 1 close used a pod-only patch for this.
+  Check: parity of the Phase 1 tree against itself via two trees reports OK.
 - [ ] **T1 — Checkpoint converter + reader** (`whisper_trt/ckpt.py`): write the new
-  format from the builder; read it with no torch. Check: round-trip test.
+  format from the builder; read it with no torch. Stream engines into deserialize
+  rather than holding every engine's bytes at once: the Phase 1 load peak is 389 MiB
+  over steady RSS at fp16 (1,959 vs 1,479 MiB on base.en). Check: round-trip test,
+  and T5 shows the load peak no higher than steady RSS + one engine.
 - [ ] **T2 — Vendored tokenizer + numpy mel** (`whisper_trt/text.py`, `whisper_trt/audio.py`).
   Check: unit tests match `whisper`'s tokens and mel to fp tolerance on fixtures.
 - [ ] **T3 — cuda-python engine runner + graph capture** (`whisper_trt/runtime.py`):
@@ -232,6 +256,9 @@ only the full wheel exists) and runs engines built with `VERSION_COMPATIBLE` +
   the lean runtime (`deserialize_cuda_engine` returns None today, silently).
 - [ ] **T3 — Requirements split**: `requirements-runtime.txt` (wyoming, numpy,
   tiktoken, cuda-python, tensorrt-lean) vs `requirements-build.txt` (today's list).
+- [ ] **T4 — Lean latency at scale**: re-check `tensorrt-lean` step latency at long
+  context and on a larger model (only base.en was measured). Check: parity vs the full
+  runtime within +3% p50.
 
 ### Close recap
 
@@ -326,4 +353,3 @@ the benchmark script reproduces the table.
 ## Deferred
 
 - Delete the stale engine checkpoints on the lab PVC — needs explicit approval.
-- Re-check `tensorrt-lean` latency at long context / larger models (only base.en measured).
