@@ -16,7 +16,7 @@ pytest.importorskip("tensorrt")  # model.py needs TRT to import
 
 from torch import nn
 
-from whisper_trt._decoder import DecodeRequest
+from whisper_trt._decoder import DecodeRequest, PrefillResult
 from whisper_trt.model import WhisperTRT
 
 SOT, NO_SPEECH, EOT, LANG = 5, 2, 1, 6
@@ -65,18 +65,26 @@ def _model(decoder: Any) -> WhisperTRT:
 
 
 class _FakeKV:
-    """Prefill returns ``sot_logits`` for the sot alone, ``last`` otherwise."""
+    """Prefill returns ``sot_logits`` at row 0 and ``last`` at the end."""
 
     def __init__(self, sot_logits: torch.Tensor, last: torch.Tensor) -> None:
         self.sot_logits, self.last = sot_logits, last
         self.prefills: list[list[int]] = []
+        self.steps = 0
 
     def compute_cross_kv(self, xa: torch.Tensor) -> torch.Tensor:
         return torch.zeros(1)
 
-    def prefill(self, ids: list[int], cross_kv: torch.Tensor) -> tuple[Any, Any]:
+    def prefill(self, ids: list[int], cross_kv: torch.Tensor) -> PrefillResult:
         self.prefills.append(list(ids))
-        return (self.sot_logits if ids == [SOT] else self.last), torch.zeros(1)
+        next_token = int(self.last.argmax(dim=-1)[0, -1].item())
+        return PrefillResult(next_token, self.last, self.sot_logits, torch.zeros(1))
+
+    def step(
+        self, token: int, pos: int, self_kv: torch.Tensor, cross_kv: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self.steps += 1
+        return SPEECH, self_kv  # greedy picks eot, so decoding ends here
 
 
 class TestDynamicKV:
@@ -86,14 +94,15 @@ class TestDynamicKV:
         decoder = _FakeKV(sot_logits=SILENT, last=SPEECH)
         text, _, _ = _model(decoder)._decode_sequence_kv(_Tok(), _request(0.6))
         assert text == ""
-        # Gated before the full prompt is prefilled.
-        assert decoder.prefills == [[SOT]]
+        # One pass over the whole prompt; the gate reads its sot row.
+        assert decoder.prefills == [[SOT, LANG]]
 
     def test_last_position_no_speech_does_not_gate(self) -> None:
-        # Speech at sot: decoding proceeds to the full prompt.
-        decoder = _FakeKV(sot_logits=SPEECH, last=SPEECH)
+        # Silence read at the last position must not gate.
+        decoder = _FakeKV(sot_logits=SPEECH, last=SILENT)
         _model(decoder)._decode_sequence_kv(_Tok(), _request(0.6))
-        assert decoder.prefills == [[SOT], [SOT, LANG]]
+        assert decoder.prefills == [[SOT, LANG]]
+        assert decoder.steps == 1  # decoding went on past the prefill
 
     def test_disabled_check_costs_no_extra_prefill(self) -> None:
         decoder = _FakeKV(sot_logits=SILENT, last=SPEECH)
@@ -128,13 +137,12 @@ class TestGraph:
         text, _, _ = _model(decoder)._decode_sequence_kv_graph(_Tok(), _request(0.6))
         assert text == ""
         assert not decoder.began
-        if prefill_engine:
-            assert decoder.prefills == [[SOT]]
+        assert decoder.prefills == [[SOT, LANG]]
 
-    def test_speech_at_sot_prefills_the_whole_prompt(self) -> None:
+    def test_speech_at_sot_prefills_the_whole_prompt_once(self) -> None:
         decoder = _FakeGraph(SPEECH, SPEECH, prefill_engine=True)
         _model(decoder)._decode_sequence_kv_graph(_Tok(), _request(0.6))
-        assert decoder.prefills == [[SOT], [SOT, LANG]]
+        assert decoder.prefills == [[SOT, LANG]]
         assert decoder.began
 
     def test_disabled_check_costs_no_extra_prefill(self) -> None:

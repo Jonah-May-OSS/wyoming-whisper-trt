@@ -12,7 +12,7 @@ a growing KV cache, so per-token work is O(prefix) instead of O(prefix^2).
 import logging
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import torch
 from torch import nn
@@ -406,6 +406,13 @@ class PrefillDecoder(nn.Module):
             The final position's hidden state ``[1, 1, n_state]`` and the
             prompt self-attention cache ``[2, n_layers, 1, prompt_len, n_state]``.
         """
+        hidden, self_kv = self.run_blocks(x, cross_kv, mask)
+        return hidden[:, -1:, :], self_kv
+
+    def run_blocks(
+        self, x: Tensor, cross_kv: Tensor, mask: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        """Run every block over the prompt; return all hidden rows and the cache."""
         new_k: list[Tensor] = []
         new_v: list[Tensor] = []
         for i, block in enumerate(cast(list[Any], self.blocks)):
@@ -413,11 +420,105 @@ class PrefillDecoder(nn.Module):
             new_k.append(k)
             new_v.append(v)
         self_kv = torch.stack([torch.stack(new_k, 0), torch.stack(new_v, 0)], 0)
-        return x[:, -1:, :], self_kv
+        return x, self_kv
 
     def summary(self) -> str:
         """Return a short human-readable component summary."""
         return "Prompt prefill decoder"
+
+
+class FusedPrefillDecoder(nn.Module):
+    """Prompt token ids in, first token and the no-speech logits out.
+
+    Wraps :class:`PrefillDecoder` with the work the runtime used to do in
+    torch around the engine: the token and positional embeddings, the causal
+    mask, the final layer norm, the tied-weight output projection and the
+    argmax.
+
+    It also returns the logits at row 0 (``<|startoftranscript|>``). Causal
+    masking makes that row identical to a prefill of ``[SOT]`` alone, so the
+    no-speech check no longer needs a second prefill call.
+
+    Positions come from a constant ``arange(n_text_ctx)`` sliced to the prompt
+    length, which exports as a plain ``Slice`` rather than a ``Range``.
+    """
+
+    def __init__(self, decoder: Any, n_head: int, n_text_ctx: int) -> None:
+        super().__init__()
+        self.prefill = PrefillDecoder(decoder.blocks, n_head)
+        self.token_embedding = decoder.token_embedding
+        self.positional_embedding = decoder.positional_embedding
+        self.ln = decoder.ln
+        self.register_buffer(
+            "positions", torch.arange(n_text_ctx, dtype=torch.long), persistent=False
+        )
+
+    @torch.no_grad()
+    def forward(
+        self, tokens: Tensor, cross_kv: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Prefill the cache from the prompt token ids.
+
+        Args:
+            tokens: Prompt token ids, int64 ``[1, prompt_len]``.
+            cross_kv: Precomputed cross K/V, ``[2, n_layers, 1, n_audio_ctx, n_state]``.
+
+        Returns:
+            The first generated token (int64 ``[1, 1]``), the prompt cache
+            ``[2, n_layers, 1, prompt_len, n_state]``, the logits at the last
+            prompt position and those at the first, each ``[1, 1, n_vocab]``.
+        """
+        idx = cast(Tensor, self.positions)[: tokens.shape[1]]
+        x = self.token_embedding(tokens) + self.positional_embedding.index_select(
+            0, idx
+        )
+        mask = torch.zeros(
+            idx.shape[0], idx.shape[0], dtype=x.dtype, device=x.device
+        ).masked_fill(idx.unsqueeze(0) > idx.unsqueeze(1), float("-inf"))
+        hidden, self_kv = self.prefill.run_blocks(x, cross_kv, mask)
+        rows = self.ln(torch.cat([hidden[:, :1, :], hidden[:, -1:, :]], dim=1))
+        weight = self.token_embedding.weight
+        logits = rows.to(weight.dtype) @ weight.transpose(0, 1)
+        last = logits[:, 1:, :]
+        return last.argmax(dim=-1), self_kv, last, logits[:, :1, :]
+
+    def summary(self) -> str:
+        """Return a short human-readable component summary."""
+        return "Fused embed + prefill + logits + argmax prompt decoder"
+
+
+class PrefillResult(NamedTuple):
+    """What one prefill pass yields."""
+
+    next_token: int
+    """The first generated token (argmax of ``logits``)."""
+    logits: Tensor
+    """Float32 ``[1, 1, n_vocab]`` at the last prompt position."""
+    sot_logits: Tensor
+    """Float32 ``[1, 1, n_vocab]`` at ``<|startoftranscript|>``, for the no-speech check."""
+    self_kv: Tensor
+    """The prompt self-attention cache ``[2, n_layers, 1, prompt_len, n_state]``."""
+
+
+def _run_prefill(module: Any, prompt_ids: list[int], cross_kv: Tensor) -> PrefillResult:
+    """Run the fused prefill engine (see :class:`FusedPrefillDecoder`)."""
+    if not prompt_ids:
+        raise ValueError("prefill needs at least one prompt token.")
+    if "tokens" not in getattr(module, "input_names", ["tokens"]):
+        raise RuntimeError(
+            "The loaded prefill engine predates the fused token-id prefill; "
+            "delete the cached engine checkpoint so it is rebuilt."
+        )
+    engine = getattr(module, "engine", None)
+    dtype = _engine_torch_dtype(engine, "tokens") if engine is not None else torch.long
+    tokens = torch.tensor([prompt_ids], dtype=dtype, device=cross_kv.device)
+    next_token, self_kv, logits, sot_logits = module(tokens, cross_kv)
+    return PrefillResult(
+        int(next_token.reshape(-1)[0].item()),
+        logits.float(),
+        sot_logits.float(),
+        self_kv,
+    )
 
 
 class TextDecoderTRTKV(nn.Module):
@@ -434,7 +535,6 @@ class TextDecoderTRTKV(nn.Module):
         self.token_embedding = state.token_embedding
         self.positional_embedding = state.positional_embedding
         self.ln = state.ln
-        self.register_buffer("mask", state.mask, persistent=False)
         self.n_layers = dims.n_text_layer
         self.n_state = dims.n_text_state
 
@@ -444,23 +544,12 @@ class TextDecoderTRTKV(nn.Module):
         return self.engines.cross_kv(xa)
 
     @torch.no_grad()
-    def prefill(self, prompt_ids: list[int], cross_kv: Tensor) -> tuple[Tensor, Tensor]:
+    def prefill(self, prompt_ids: list[int], cross_kv: Tensor) -> PrefillResult:
         """Prime the KV cache from the prompt in a single masked pass.
 
-        Returns the logits predicting the first generated token and the
-        initial self-attention cache (length == ``len(prompt_ids)``).
+        The cache length equals ``len(prompt_ids)``.
         """
-        device = cross_kv.device
-        prompt_len = len(prompt_ids)
-        tokens = torch.tensor([prompt_ids], dtype=torch.long, device=device)
-        pos = self.positional_embedding[:prompt_len].to(device)
-        hidden_in = self.token_embedding(tokens).to(device) + pos
-        mask = cast(Tensor, self.mask)[:prompt_len, :prompt_len].to(device)
-        last_hidden, self_kv = self.engines.prefill(hidden_in, cross_kv, mask)
-        last_hidden = self.ln(last_hidden)
-        weight = self.token_embedding.weight.to(device)
-        logits = (last_hidden.to(weight.dtype) @ torch.transpose(weight, 0, 1)).float()
-        return logits, self_kv
+        return _run_prefill(self.engines.prefill, prompt_ids, cross_kv)
 
     @torch.no_grad()
     def step(
@@ -536,7 +625,6 @@ class TextDecoderTRTKVGraph(nn.Module):
         self.token_embedding = state.token_embedding
         self.positional_embedding = state.positional_embedding
         self.ln = state.ln
-        self.register_buffer("mask", state.mask, persistent=False)
         self.n_layers = dims.n_text_layer
         self.n_state = dims.n_text_state
         self.n_audio_ctx = dims.n_audio_ctx
@@ -679,21 +767,11 @@ class TextDecoderTRTKVGraph(nn.Module):
         )
 
     @torch.no_grad()
-    def prefill(self, prompt_ids: list[int], cross_kv: Tensor) -> tuple[Tensor, Tensor]:
+    def prefill(self, prompt_ids: list[int], cross_kv: Tensor) -> PrefillResult:
         """Prime the KV cache from the prompt in a single masked pass."""
         if self.engines.prefill is None:
             raise RuntimeError("No prefill engine loaded; use prefill_by_steps().")
-        device = cross_kv.device
-        prompt_len = len(prompt_ids)
-        tokens = torch.tensor([prompt_ids], dtype=torch.long, device=device)
-        pos = self.positional_embedding[:prompt_len].to(device)
-        hidden_in = self.token_embedding(tokens).to(device) + pos
-        mask = cast(Tensor, self.mask)[:prompt_len, :prompt_len].to(device)
-        last_hidden, self_kv = self.engines.prefill(hidden_in, cross_kv, mask)
-        last_hidden = self.ln(last_hidden)
-        weight = self.token_embedding.weight.to(device)
-        logits = (last_hidden.to(weight.dtype) @ torch.transpose(weight, 0, 1)).float()
-        return logits, self_kv
+        return _run_prefill(self.engines.prefill, prompt_ids, cross_kv)
 
     @torch.no_grad()
     def begin(

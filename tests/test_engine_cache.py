@@ -99,7 +99,7 @@ class TestArchKeyedFilename:
                 get_model_filename(
                     "base.en", "float16", decoder_mode="kv", max_workspace_mb=1024
                 )
-                == "base_en_trt_float16_kv4_ws1024_sm86_trt11_2_1_2.pth"
+                == "base_en_trt_float16_kv5_ws1024_sm86_trt11_2_1_2.pth"
             )
 
     def test_different_trt_versions_never_share_a_filename(self) -> None:

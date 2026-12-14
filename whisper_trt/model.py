@@ -58,7 +58,8 @@ from ._decoder import (
     DecoderEngines,
     DecodeRequest,
     FusedGraphDecoderStep,
-    PrefillDecoder,
+    FusedPrefillDecoder,
+    PrefillResult,
     TextDecoderEngine,
     TextDecoderState,
     TextDecoderTRT,
@@ -623,17 +624,17 @@ class WhisperTRT(nn.Module):
 
         return out_tokens, cur_len, cur_len
 
-    def _prime_cache(self, request: DecodeRequest) -> tuple[Tensor, Tensor, Tensor]:
+    def _prime_cache(self, request: DecodeRequest) -> tuple[PrefillResult, Tensor]:
         """Prefill the KV cache from the prompt and precompute cross K/V.
 
-        Returns the logits that predict the first generated token, the primed
-        self-attention cache, and the (static) cross-attention cache.
+        Returns the prefill result (first token, its logits, the logits at
+        ``<|startoftranscript|>`` and the primed self-attention cache) and the
+        (static) cross-attention cache.
         """
         decoder = cast(TextDecoderTRTKV, self.decoder)
         cross_kv = decoder.compute_cross_kv(request.audio_features)
         prompt_ids = request.out_tokens[0, : request.prompt_len].tolist()
-        logits, self_kv = decoder.prefill(prompt_ids, cross_kv)
-        return logits, self_kv, cross_kv
+        return decoder.prefill(prompt_ids, cross_kv), cross_kv
 
     def _decode_sequence(
         self,
@@ -671,23 +672,21 @@ class WhisperTRT(nn.Module):
             # the device, so there is no begin() to call. It also keeps the
             # logits at the sot token, which is all the no-speech check needs.
             logits = decoder.prefill_by_steps(prompt_ids, cross_kv)
-            self_kv = None
             if self._is_no_speech(
                 tokenizer, decoder.first_logits, request.no_speech_threshold
             ):
                 return "", [], time.perf_counter() - decode_start
+            next_token_id = int(logits.argmax(dim=-1)[0, -1].item())
         else:
-            if self._no_speech_enabled(tokenizer, request.no_speech_threshold):
-                sot_logits, _ = decoder.prefill(prompt_ids[:1], cross_kv)
-                if self._is_no_speech(
-                    tokenizer, sot_logits, request.no_speech_threshold
-                ):
-                    return "", [], time.perf_counter() - decode_start
-            logits, self_kv = decoder.prefill(prompt_ids, cross_kv)
-
-        next_token_id = int(logits.argmax(dim=-1)[0, -1].item())
-        if self_kv is not None:
-            decoder.begin(cross_kv, self_kv, request.prompt_len, next_token_id)
+            # One pass yields both the first token and the logits at sot
+            # (row 0 of a causal pass equals a prefill of sot alone).
+            primed = decoder.prefill(prompt_ids, cross_kv)
+            if self._is_no_speech(
+                tokenizer, primed.sot_logits, request.no_speech_threshold
+            ):
+                return "", [], time.perf_counter() - decode_start
+            next_token_id = primed.next_token
+            decoder.begin(cross_kv, primed.self_kv, request.prompt_len, next_token_id)
 
         # Pipelined: the step that predicts the next token is queued before
         # the host reads the current one, so the GPU never idles while Python
@@ -799,19 +798,17 @@ class WhisperTRT(nn.Module):
         chunks: list[str] = []
         decode_start = time.perf_counter()
         decoder = cast(TextDecoderTRTKV, self.decoder)
-        if self._no_speech_enabled(tokenizer, request.no_speech_threshold):
-            cross_kv = decoder.compute_cross_kv(request.audio_features)
-            sot_logits, _ = decoder.prefill([tokenizer.sot], cross_kv)
-            if self._is_no_speech(tokenizer, sot_logits, request.no_speech_threshold):
-                return "", [], time.perf_counter() - decode_start
-            prompt_ids = request.out_tokens[0, : request.prompt_len].tolist()
-            logits, self_kv = decoder.prefill(prompt_ids, cross_kv)
-        else:
-            logits, self_kv, cross_kv = self._prime_cache(request)
+        primed, cross_kv = self._prime_cache(request)
+        if self._is_no_speech(
+            tokenizer, primed.sot_logits, request.no_speech_threshold
+        ):
+            return "", [], time.perf_counter() - decode_start
+        self_kv = primed.self_kv
+        next_token_id = primed.next_token
 
         last_token_id = -1
         while request.cur_len < request.max_len:
-            last_token_id = int(logits.argmax(dim=-1)[0, -1].item())
+            last_token_id = next_token_id
             request.out_tokens[0, request.cur_len] = last_token_id
             request.cur_len += 1
 
@@ -827,6 +824,7 @@ class WhisperTRT(nn.Module):
             logits, self_kv = decoder.step(
                 last_token_id, request.cur_len - 1, self_kv, cross_kv
             )
+            next_token_id = int(logits.argmax(dim=-1)[0, -1].item())
 
         end_index = request.cur_len
         if last_token_id == tokenizer.eot:
@@ -1285,49 +1283,39 @@ class WhisperTRTBuilder:
     @classmethod
     @torch.no_grad()
     def build_prefill_engine(cls) -> Any:
-        """Build the prompt-prefill engine (full masked pass over the prompt).
+        """Build the prompt-prefill engine: token ids in, first token out.
 
-        The prompt length (axis 1 of ``x``, both axes of ``mask``, axis 3 of
-        the emitted cache) is dynamic from 1 to ``n_text_ctx``.
+        Runs :class:`FusedPrefillDecoder`. The prompt length (axis 1 of
+        ``tokens``, axis 3 of the emitted cache) is dynamic from 1 to
+        ``n_text_ctx``.
         """
         dims = cls._load_model_once()
         model_inst = load_model(cls.model).cuda().eval()
-        module = PrefillDecoder(model_inst.decoder.blocks, dims.n_text_head)
+        n_text_ctx = dims.n_text_ctx
+        module = FusedPrefillDecoder(
+            model_inst.decoder, dims.n_text_head, n_text_ctx
+        ).cuda()
 
         n_layers = dims.n_text_layer
         n_state = dims.n_text_state
         n_audio_ctx = dims.n_audio_ctx
-        n_text_ctx = dims.n_text_ctx
         opt_len = max(2, min(8, n_text_ctx // 16))
 
-        x = torch.randn(1, opt_len, n_state).cuda()
+        tokens = torch.zeros(1, opt_len, dtype=torch.long).cuda()
         cross_kv = torch.randn(2, n_layers, 1, n_audio_ctx, n_state).cuda()
-        mask = torch.zeros(opt_len, opt_len).cuda()
 
         _reclaim_memory()
         with disable_sdpa():
             return _torch2trt_convert(
                 module,
-                [x, cross_kv, mask],
+                [tokens, cross_kv],
                 use_onnx=True,
                 int8_mode=False,
-                min_shapes=[
-                    (1, 1, n_state),
-                    (2, n_layers, 1, n_audio_ctx, n_state),
-                    (1, 1),
-                ],
-                opt_shapes=[
-                    (1, opt_len, n_state),
-                    (2, n_layers, 1, n_audio_ctx, n_state),
-                    (opt_len, opt_len),
-                ],
-                max_shapes=[
-                    (1, n_text_ctx, n_state),
-                    (2, n_layers, 1, n_audio_ctx, n_state),
-                    (n_text_ctx, n_text_ctx),
-                ],
-                input_names=["x", "cross_kv", "mask"],
-                output_names=["last_hidden", "self_kv"],
+                min_shapes=[(1, 1), (2, n_layers, 1, n_audio_ctx, n_state)],
+                opt_shapes=[(1, opt_len), (2, n_layers, 1, n_audio_ctx, n_state)],
+                max_shapes=[(1, n_text_ctx), (2, n_layers, 1, n_audio_ctx, n_state)],
+                input_names=["tokens", "cross_kv"],
+                output_names=["next_token", "self_kv", "logits", "sot_logits"],
                 max_workspace_size=cls._effective_workspace(),
                 fp16_mode=cls._decoder_fp16(),
                 log_level=_trt_log_level(cls.verbose),
@@ -1950,12 +1938,14 @@ MODEL_BUILDERS = {
 # Per-decoder-mode on-disk engine layout tag. Bump a value when that mode's
 # serialized layout changes so stale checkpoints are rebuilt rather than
 # mis-loaded; the two modes also get distinct tags so their caches never
-# collide. "kv4" = the three-engine KV-cached decoder (cross_kv + prefill +
-# step); "simple1" = the single full-recompute decoder engine; "kvgraph2" =
+# collide. "kv5" = the three-engine KV-cached decoder (cross_kv + prefill +
+# step); "simple1" = the single full-recompute decoder engine; "kvgraph3" =
 # the fixed-capacity CUDA-graph step engine taking a token id and returning the
-# next one (kvgraph1 took and returned hidden states). Pre-schema
-# engines used no tag, so those files remain on disk untouched.
-_ENGINE_SCHEMA = {"kv": "kv4", "simple": "simple1", "kv_graph": "kvgraph2"}
+# next one (kvgraph1 took and returned hidden states). kv5/kvgraph3 replaced
+# kv4/kvgraph2 when the prefill engine switched from hidden states to token
+# ids in, first token and sot logits out. Pre-schema engines used no tag, so
+# those files remain on disk untouched.
+_ENGINE_SCHEMA = {"kv": "kv5", "simple": "simple1", "kv_graph": "kvgraph3"}
 
 
 def get_model_filename(
@@ -1990,7 +1980,7 @@ def get_model_filename(
     Returns:
         str: Filename with the quant mode, schema, workspace, GPU architecture,
             and TensorRT version embedded
-            (e.g. "tiny_trt_float16_kv4_ws1024_sm89_trt11_2_1_2.pth").
+            (e.g. "tiny_trt_float16_kv5_ws1024_sm89_trt11_2_1_2.pth").
 
     Raises:
         RuntimeError: If ``name`` is not a recognised model name or if

@@ -112,9 +112,21 @@ Transcripts are unchanged and step latency is no worse. Check:
   > (−7.44, −8.1%). Costs until T4 drops the torch copy of the embedding: step engine
   > 44.9 → 94.8 MB, ckpt 305.0 → 336.7 MB (+31.7, +10.4%), VRAM 540 → 550 MiB (+10,
   > +1.9%); steady RSS 1568 → 1547 MiB (−21, −1.3%), load peak 1581 → 1752 (+171).
-- [ ] **T3 — Same for prefill (token ids in; first token + SOT logits out)**
+- [x] **T3 — Same for prefill (token ids in; first token + SOT logits out)**
   Changes: prefill export + `KVDecoder.prefill` · Check: parity identical incl. the
   no-speech gate on silence · Depends on: T2
+  > **Summary:** `FusedPrefillDecoder` (tags `kv5`/`kvgraph3`): int64 token ids + cross K/V
+  > in; next token, self K/V, last-row logits and SOT-row logits out. Positions and the
+  > causal mask are built in-engine, so the mask buffers are gone. Callers prefill once
+  > and gate on the SOT row, which removes the second prefill when the no-speech gate is
+  > on. Needed int64 in torch2trt's dtype map (Jonah-May-OSS/torch2trt#20, bumped).
+  > A/B on glados-02 (3×30 runs, 4 clips, both modes): texts identical; graph p50 70.20
+  > → 69.11 ms (−1.09, −1.6%), kv 77.20 → 76.14 (−1.06, −1.4%). The no-speech gate makes
+  > the same call on all 6 inputs in both modes (silence 0.937, noise 0.838, speech ≤
+  > 0.024; probabilities within 9e-4 of REF). Costs until T4/T5 drop the torch copy of
+  > the embedding: prefill engine 44.9 → 96.0 MB; ckpt 336.7 → 420.2 MB (+83.5, +24.8%;
+  > engine blobs pickle at ~1.56× their size, a Phase 2 converter item); VRAM 550 → 594
+  > MiB graph (+44, +8.0%), 500 → 532 kv (+32, +6.4%).
 - [ ] **T4 — Simplify decode loops and drop torch math from them**
   Changes: `whisper_trt/model.py` decode loops, `_decoder.py` graph decoder;
   remove `text_decoder_extra_state` from new checkpoints (bump version) ·
