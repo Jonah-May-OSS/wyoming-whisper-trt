@@ -52,7 +52,7 @@ the current torch runtime.
 **Milestone:** The kv_graph decoder engines take token ids + position and return
 the next token id (and grown KV); the Python decode loop does no torch math.
 Transcripts are unchanged and step latency is no worse. Check:
-`uv run pytest tests -q` passes, and `script/parity.py --ref <live ckpt> --new <new ckpt>`
+`uv run pytest tests -q` passes, and `.venv/bin/python script/parity --ref <live ckpt> --new <new ckpt>`
 (written in T1) reports identical text on every fixture clip and a step p50 within
 +3% of baseline on the lab pod.
 
@@ -83,7 +83,7 @@ Transcripts are unchanged and step latency is no worse. Check:
 ### Tasks
 
 - [x] **T1 — Parity + latency harness**
-  Changes: `script/parity.py` (new): load two checkpoints, transcribe the fixture
+  Changes: `script/parity` (new): load two checkpoints, transcribe the fixture
   clips (resampling correctly — the lamp clip is not 16 kHz), diff texts, report
   per-engine and per-transcribe p50/p90 · Check: run it live-vs-live on the pod →
   identical, two runs agree within noise · Depends on: —
@@ -179,7 +179,7 @@ defaults to False, and mixing fp32 with fp16 changed one word ("Liam"/"Leo").
 
 **Milestone:** With torch, torch2trt and `whisper` uninstalled from a venv, the
 server loads a converted checkpoint and transcribes every fixture identically to
-Phase 1. Check: `script/parity.py` against the Phase 1 checkpoint →
+Phase 1. Check: `.venv/bin/python script/parity --ref <Phase 1 ckpt> --new <new ckpt>` against the Phase 1 checkpoint →
 identical, and `python -c "import wyoming_whisper_trt.__main__, sys; assert not {'torch','torch2trt','whisper'} & sys.modules.keys()"`;
 whole-process RSS and VRAM recorded vs Phase 1.
 

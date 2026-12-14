@@ -7,7 +7,7 @@ the loop keeps exactly the synchronous loop's tokens and stopping points even
 though it queues one step ahead.
 """
 
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import torch
@@ -53,8 +53,8 @@ class _ScriptedDecoder(TextDecoderTRTKVGraph):
     def compute_cross_kv(self, xa: torch.Tensor) -> torch.Tensor:
         return torch.zeros(1)
 
-    def prefill_by_steps(self, ids: list[int], cross_kv: torch.Tensor) -> Any:
-        self._host_pos = len(ids)
+    def prefill_by_steps(self, prompt_ids: list[int], cross_kv: torch.Tensor) -> Any:
+        self._host_pos = len(prompt_ids)
         self._reset_pending()
         self._token.fill_(self.first)
         logits = torch.zeros(1, 1, VOCAB)
@@ -88,7 +88,7 @@ def _run(
 ) -> tuple[str, list[str], _ScriptedDecoder]:
     decoder = _ScriptedDecoder(first, script, capacity)
     text, chunks, _ = _model(decoder)._decode_sequence_kv_graph(
-        _Tok(), _request(max_len, **kw)
+        cast(Any, _Tok()), _request(max_len, **kw)
     )
     return text, chunks, decoder
 

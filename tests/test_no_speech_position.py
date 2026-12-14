@@ -7,7 +7,7 @@ Upstream Whisper takes the probability from the logits *at*
 decode path hands to the gate, using stub decoders (no GPU needed).
 """
 
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import torch
@@ -102,20 +102,22 @@ class _FakeGraph(_FakeKV):
 class TestGraph:
     def test_silence_at_sot_is_suppressed(self) -> None:
         decoder = _FakeGraph(SILENT, SPEECH)
-        text, _, _ = _model(decoder)._decode_sequence_kv_graph(_Tok(), _request(0.6))
+        text, _, _ = _model(decoder)._decode_sequence_kv_graph(
+            cast(Any, _Tok()), _request(0.6)
+        )
         assert text == ""
         assert decoder.prefills == [[SOT, LANG]]
         assert decoder.primed == 1
 
     def test_speech_at_sot_prefills_the_whole_prompt_once(self) -> None:
         decoder = _FakeGraph(SPEECH, SPEECH)
-        _model(decoder)._decode_sequence_kv_graph(_Tok(), _request(0.6))
+        _model(decoder)._decode_sequence_kv_graph(cast(Any, _Tok()), _request(0.6))
         assert decoder.prefills == [[SOT, LANG]]
         assert decoder.primed == 1
 
     def test_disabled_check_costs_no_extra_prefill(self) -> None:
         decoder = _FakeGraph(SILENT, SPEECH)
-        _model(decoder)._decode_sequence_kv_graph(_Tok(), _request(None))
+        _model(decoder)._decode_sequence_kv_graph(cast(Any, _Tok()), _request(None))
         assert decoder.prefills == [[SOT, LANG]]
 
 

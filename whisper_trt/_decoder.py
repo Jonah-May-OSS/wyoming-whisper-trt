@@ -246,6 +246,7 @@ class FusedGraphDecoderStep(nn.Module):
         self.ln = decoder.ln
         # A constant in the exported graph: slot indices for the C cache slots
         # plus the new token at index C.
+        self.slots: Tensor
         self.register_buffer(
             "slots", torch.arange(capacity + 1, dtype=torch.long), persistent=False
         )
@@ -621,16 +622,20 @@ class TextDecoderTRTKVGraph(nn.Module):
 
     def _cross_kv_fits_buffer(self, module: Any, xa: Tensor) -> bool:
         """True when the cross-K/V engine's I/O lines up with ``_cross``."""
-        names = (
-            getattr(module, "input_names", None),
-            getattr(module, "output_names", None),
-        )
-        if any(not n or len(n) != 1 for n in names) or not hasattr(module, "context"):
+        inputs = getattr(module, "input_names", None)
+        outputs = getattr(module, "output_names", None)
+        if (
+            not inputs
+            or not outputs
+            or len(inputs) != 1
+            or len(outputs) != 1
+            or not hasattr(module, "context")
+        ):
             return False
         engine = module.engine
         return (
-            _engine_torch_dtype(engine, names[1][0]) == self._cross.dtype
-            and _engine_torch_dtype(engine, names[0][0]) == xa.dtype
+            _engine_torch_dtype(engine, outputs[0]) == self._cross.dtype
+            and _engine_torch_dtype(engine, inputs[0]) == xa.dtype
         )
 
     @torch.no_grad()

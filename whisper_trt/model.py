@@ -32,9 +32,11 @@ import importlib.resources
 import inspect
 import logging
 import os
+import pickle
 import re
 import time
 import wave
+import zipfile
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -666,7 +668,7 @@ class WhisperTRT(nn.Module):
         """
         chunks: list[str] = []
         decode_start = time.perf_counter()
-        decoder = cast(TextDecoderTRTKVGraph, self.decoder)
+        decoder = self.decoder
 
         cross_kv = decoder.compute_cross_kv(request.audio_features)
         prompt_ids = request.out_tokens[0, : request.prompt_len].tolist()
@@ -1400,7 +1402,19 @@ class WhisperTRTBuilder:
             cls.build_audio_encoder_engine().state_dict()
         )
         _reclaim_memory()
-        torch.save(checkpoint, output_path)
+        # Write beside the target and rename into place, so a build killed
+        # mid-write (OOM, pod eviction) never leaves a truncated checkpoint at
+        # the cache path for the next start to trip over.
+        # The pid keeps two builders sharing a cache dir off each other's file.
+        tmp_path = f"{output_path}.{os.getpid()}.tmp"
+        try:
+            with open(tmp_path, "wb") as f:
+                torch.save(checkpoint, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, output_path)
+        finally:
+            Path(tmp_path).unlink(missing_ok=True)
 
     @classmethod
     def get_tokenizer(cls) -> Tokenizer:
@@ -1486,8 +1500,26 @@ class WhisperTRTBuilder:
         # unrestricted unpickling would execute whatever it carries. Everything
         # these hold survives the restricted unpickler -- tensors, dicts,
         # OrderedDicts, primitives, and the bytearray TensorRT plans.
-        checkpoint = torch.load(trt_model_path, map_location="cpu", weights_only=True)
-        dims = ModelDimensions(**checkpoint["dims"])
+        try:
+            checkpoint = torch.load(
+                trt_model_path, map_location="cpu", weights_only=True
+            )
+            dims = ModelDimensions(**checkpoint["dims"])
+        except (
+            RuntimeError,
+            EOFError,
+            KeyError,
+            TypeError,
+            pickle.UnpicklingError,
+            zipfile.BadZipFile,
+        ) as err:
+            # A truncated or foreign file is as dead as a plan for another GPU:
+            # route it to load_trt_model's discard-and-rebuild path. OSError
+            # (permissions, a missing mount) is deliberately not caught -- the
+            # file may be fine, so it must not be deleted.
+            raise IncompatibleEngineError(
+                f"Unreadable TRT checkpoint at {trt_model_path}: {err}"
+            ) from err
         # One scratch pool for every engine in this checkpoint. The pool is
         # referenced by each TRTModule, so it stays alive as long as the
         # contexts that point into it — it must not outlive them or be dropped
