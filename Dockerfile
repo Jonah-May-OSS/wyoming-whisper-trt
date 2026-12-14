@@ -38,6 +38,16 @@ RUN printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\nAcquire::https:
     # optional. Anything that starts using whisper.timing on CUDA must restore
     # triton: that module catches RuntimeError, not ImportError.
     && .venv/bin/python3 -m pip uninstall -y triton \
+    # The TensorRT wheel also ships builder resources for cross-building
+    # Windows engines (~1.85 GB of libnvinfer_builder_resource_win_*). This
+    # image only builds engines for the Linux runtime it runs on; the builder
+    # probes those files but builds fine without them (checked on TRT 11.5).
+    && rm -f .venv/lib/python3*/site-packages/tensorrt_libs/libnvinfer_builder_resource_win_* \
+    # NVSHMEM device bitcode/static lib (~148 MB) is only read by
+    # torch.distributed._symmetric_memory._nvshmem_triton, which needs triton
+    # (removed above). torch import maps libnvshmem_host.so.3, which stays.
+    && rm -f .venv/lib/python3*/site-packages/nvidia/nvshmem/lib/libnvshmem_device*.bc \
+             .venv/lib/python3*/site-packages/nvidia/nvshmem/lib/libnvshmem_device.a \
     # Trim caches/build leftovers so the copied venv layer stays lean.
     && find /usr/src/wyoming-whisper-trt/.venv -type d -name __pycache__ -prune -exec rm -rf {} + \
     && rm -rf /root/.cache/pip /usr/src/wyoming-whisper-trt/.git \
