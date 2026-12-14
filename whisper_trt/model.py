@@ -42,7 +42,7 @@ import zipfile
 
 if sys.platform != "win32":  # Windows cannot unlink an open file anyway.
     import fcntl
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -427,7 +427,7 @@ def _lock_tmp(fd: int) -> None:
 @contextmanager
 def _tmp_creation_guard(
     directory: str, target_name: str, *, cleanup: bool
-) -> Iterator[bool]:
+) -> Generator[bool]:
     """Keep cleanup out while a writer creates and locks its temporary file.
 
     Writers hold a shared lock on a per-target guard file from before mkstemp
