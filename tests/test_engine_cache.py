@@ -214,3 +214,42 @@ class TestIncompatibleEngineRecovery:
         with patch.object(builder, "load", side_effect=load_then_race):
             model = _load(cached_engine, builder, build=True)
         assert model is not None
+
+
+def _cached_name(ws: int, version: str = "11.5.0.63", mode: str = "float16") -> str:
+    with _cuda_available(True), _capability(8, 9), _trt_version(version):
+        return get_model_filename("base.en", mode, "kv_graph", max_workspace_mb=ws)
+
+
+def _find(directory: Path, version: str = "11.5.0.63", mode: str = "float16"):
+    from whisper_trt import find_cached_workspace_mb
+
+    with _cuda_available(True), _capability(8, 9), _trt_version(version):
+        return find_cached_workspace_mb(directory, "base.en", mode, "kv_graph")
+
+
+def test_cached_workspace_reuses_an_engine_built_with_another_budget(
+    tmp_path: Path,
+) -> None:
+    """Less free VRAM at startup must not orphan an engine already on disk."""
+    (tmp_path / _cached_name(512)).touch()
+    assert _find(tmp_path) == 512
+
+
+def test_cached_workspace_prefers_the_largest_budget(tmp_path: Path) -> None:
+    """The widest tactic search wins when several engines match."""
+    for ws in (256, 1024, 512):
+        (tmp_path / _cached_name(ws)).touch()
+    assert _find(tmp_path) == 1024
+
+
+def test_cached_workspace_ignores_other_configurations(tmp_path: Path) -> None:
+    """Another TensorRT version or compute type is not a usable engine."""
+    (tmp_path / _cached_name(1024, version="11.2.1.2")).touch()
+    (tmp_path / _cached_name(1024, mode="float32")).touch()
+    (tmp_path / (_cached_name(1024) + ".tmp")).touch()
+    assert _find(tmp_path) is None
+
+
+def test_cached_workspace_is_none_for_a_missing_directory(tmp_path: Path) -> None:
+    assert _find(tmp_path / "absent") is None

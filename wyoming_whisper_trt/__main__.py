@@ -30,6 +30,7 @@ from whisper_trt import (
     WhisperTRT,
     WhisperTRTBuilder,
     auto_workspace_mb,
+    find_cached_workspace_mb,
     get_device_arch_tag,
     get_model_filename,
     get_trt_version_tag,
@@ -527,16 +528,6 @@ async def main() -> None:
         WhisperTRTBuilder.effective_decoder_mode(),
     )
 
-    # Resolve the build-time workspace budget. When unset, pick one from the
-    # model size and free VRAM (more generous for large models); an explicit
-    # --max-workspace-mb always wins. Does not control runtime VRAM.
-    WhisperTRTBuilder.max_workspace_explicit = args.max_workspace_mb is not None
-    if args.max_workspace_mb is None:
-        args.max_workspace_mb = auto_workspace_mb(model_name)
-        logger.debug("Auto-selected TensorRT workspace: %d MiB.", args.max_workspace_mb)
-    WhisperTRTBuilder.max_workspace_size = args.max_workspace_mb << 20
-    logger.debug("TensorRT max workspace set to %d MiB.", args.max_workspace_mb)
-
     # Set download directory to first data directory if not specified
     if not args.download_dir:
         args.download_dir = args.data_dir[0]
@@ -554,6 +545,28 @@ async def main() -> None:
             "Failed to create download directory at '%s': %s", download_path, e
         )
         sys.exit(1)
+
+    # Resolve the build-time workspace budget. When unset, pick one from the
+    # model size and free VRAM (more generous for large models); an explicit
+    # --max-workspace-mb always wins. Does not control runtime VRAM.
+    WhisperTRTBuilder.max_workspace_explicit = args.max_workspace_mb is not None
+    if args.max_workspace_mb is None:
+        # An engine already on disk wins over a fresh pick: the fresh pick
+        # depends on how much VRAM happens to be free right now, and a
+        # different answer would rebuild an engine that already exists.
+        cached_mb = find_cached_workspace_mb(
+            download_path, model_name, WhisperTRTBuilder.get_compute_type()
+        )
+        if cached_mb is not None:
+            args.max_workspace_mb = cached_mb
+            logger.debug("Reusing cached engine's workspace: %d MiB.", cached_mb)
+        else:
+            args.max_workspace_mb = auto_workspace_mb(model_name)
+            logger.debug(
+                "Auto-selected TensorRT workspace: %d MiB.", args.max_workspace_mb
+            )
+    WhisperTRTBuilder.max_workspace_size = args.max_workspace_mb << 20
+    logger.debug("TensorRT max workspace set to %d MiB.", args.max_workspace_mb)
 
     # Load Whisper TRT model
     try:

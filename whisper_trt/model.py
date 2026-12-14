@@ -1553,8 +1553,16 @@ class WhisperTRTBuilder:
         """
         if model_inst is None:
             model_inst = load_model(cls.model)
+        token_embedding = model_inst.decoder.token_embedding.state_dict()
+        if cls._decoder_fp16():
+            # The loader casts this table to FP16 anyway (see
+            # `_load_text_decoder_state`), so storing it FP32 only doubles its
+            # share of every checkpoint: ~50 MB for base, ~100 MB for the
+            # multilingual large vocab. Rounding once here instead of at load
+            # gives bit-identical weights.
+            token_embedding = {k: v.half() for k, v in token_embedding.items()}
         return {
-            "token_embedding": model_inst.decoder.token_embedding.state_dict(),
+            "token_embedding": token_embedding,
             "positional_embedding": model_inst.decoder.positional_embedding,
             "ln": model_inst.decoder.ln.state_dict(),
             "mask": model_inst.decoder.mask,
@@ -1682,7 +1690,13 @@ class WhisperTRTBuilder:
     ) -> TextDecoderState:
         """Reconstruct the shared (non-engine) decoder state from a checkpoint."""
         text_state = checkpoint["text_decoder_extra_state"]
-        token_embedding = nn.Embedding(dims.n_vocab, dims.n_text_state)
+        # Built directly in the dtype it will be used in, so loading never
+        # holds an FP32 copy of the table; `load_state_dict` casts either kind
+        # of checkpoint (FP32 from older builds, FP16 from newer ones).
+        embedding_dtype = torch.float16 if cls._decoder_fp16() else torch.float32
+        token_embedding = nn.Embedding(
+            dims.n_vocab, dims.n_text_state, dtype=embedding_dtype
+        )
         token_embedding.load_state_dict(text_state["token_embedding"])
         if cls._decoder_fp16():
             # This table is the largest thing torch itself keeps resident: the
@@ -1976,6 +1990,38 @@ def get_model_filename(
         f"{stem}_{quant_mode}_{schema}_ws{workspace_mb}"
         f"_{get_device_arch_tag()}_{get_trt_version_tag()}{ext}"
     )
+
+
+def find_cached_workspace_mb(
+    directory: str | os.PathLike[str],
+    name: str,
+    quant_mode: str,
+    decoder_mode: str | None = None,
+) -> int | None:
+    """Return the workspace of an engine already cached for this configuration.
+
+    The automatic workspace is clamped by the VRAM free at startup, which on a
+    shared GPU changes from one start to the next. Because the workspace is
+    part of the engine filename, a start with less free VRAM looked for a
+    different file, missed the cache and rebuilt an engine that was already on
+    disk under another ``ws`` value. The workspace only matters while building:
+    an engine built with any budget is valid for this model, compute type,
+    decoder mode, GPU and TensorRT version, so reuse it. When several exist
+    the largest budget wins, since it had the widest tactic search.
+
+    Returns:
+        int | None: The cached engine's workspace in MiB, or None when there is
+            no matching engine (or the directory cannot be read).
+    """
+    template = get_model_filename(name, quant_mode, decoder_mode, max_workspace_mb=0)
+    prefix, suffix = template.split("_ws0_", 1)
+    pattern = re.compile(re.escape(prefix) + r"_ws(\d+)_" + re.escape(suffix) + r"\Z")
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return None
+    found = [int(m.group(1)) for n in names if (m := pattern.match(n))]
+    return max(found) if found else None
 
 
 def load_trt_model(
