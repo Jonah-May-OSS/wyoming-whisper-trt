@@ -165,7 +165,9 @@ def _run_single(args: argparse.Namespace) -> int:
             result = model.transcribe(audio, language=args.language)
             ms.append((time.perf_counter() - t) * 1000.0)
             texts.append(result["text"].strip())
-        clips[path.name] = {
+        # Key by the full path so two clips with the same basename stay apart;
+        # the table prints the basename.
+        clips[str(path.resolve())] = {
             "text": texts[0],
             "deterministic": len(set(texts)) == 1,
             "ms": ms,
@@ -286,7 +288,7 @@ def _print_table(names: list[str], ref: SideResults, new: SideResults) -> None:
         delta = _delta_pct(r50, n50)
         match = ref.texts.get(name) == new.texts.get(name)
         print(
-            f"{name:<44}"
+            f"{Path(name).name:<44}"
             f"{_fmt(r50, 10)}{_fmt(n50, 10)}{_fmt(delta, 9)}"
             f"{_fmt(r90, 10)}{_fmt(n90, 10)}"
             f"  {'ok' if match else 'DIFF'}"
@@ -367,6 +369,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.ref is None or args.new is None:
         print("--ref and --new are required", file=sys.stderr)
         return 2
+    if args.rounds < 1:
+        print("--rounds must be at least 1", file=sys.stderr)
+        return 2
+    if args.eval_dir is not None and not args.eval_dir.is_dir():
+        print(f"--eval-dir is not a directory: {args.eval_dir}", file=sys.stderr)
+        return 2
 
     clips = [c.resolve() for c in _resolve_clips(args)]
     missing = [str(c) for c in clips if not Path(c).exists()]
@@ -375,7 +383,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     ref, new = _collect(
-        (args.ref, args.new), clips, args.model, args.language, args.runs, args.rounds
+        (args.ref.resolve(), args.new.resolve()),
+        clips,
+        args.model,
+        args.language,
+        args.runs,
+        args.rounds,
     )
 
     names = list(ref.texts)
