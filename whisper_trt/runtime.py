@@ -215,7 +215,11 @@ class Event:
 
     def __init__(self) -> None:
         self._event: Any = check(
-            cudart.cudaEventCreateWithFlags(cudart.cudaEventDisableTiming)
+            # Event waits have their own scheduling flag, independent of
+            # the device policy used by stream synchronization.
+            cudart.cudaEventCreateWithFlags(
+                cudart.cudaEventDisableTiming | cudart.cudaEventBlockingSync
+            )
         )
 
     def record(self, stream: Stream) -> None:

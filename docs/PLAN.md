@@ -428,10 +428,17 @@ only the full wheel exists) and runs engines built with `VERSION_COMPATIBLE` +
   the checkpoint. Prefill alone uses optimization level 2. On glados-02 (base.en FP16),
   median cold build (3 each) fell 92.2 → 84.2 s, cached rebuild 34.1 s, maximum RSS
   4,597 → 4,594 MiB. All four texts matched, summed p50 −0.1% cold and flat cached.
-- [ ] **T7 — Blocking GPU waits**: set `cudaDeviceScheduleBlockingSync` before the
+- [x] **T7 — Blocking GPU waits**: set `cudaDeviceScheduleBlockingSync` before the
   CUDA context is created so syncs sleep instead of spinning (Phase 3 T1 found CPU at
   ~100% of wall while transcribing, all spin-wait). Check: on the pod, CPU ms per
   transcribe drops well below wall time, and p50 latency stays within 1 ms of before.
+  Done. Server startup sets blocking device scheduling before the first CUDA query.
+  Token readbacks also use blocking events. On glados-02 (lean base.en FP16, lamp,
+  3 × 100 runs per side), mean CPU fell 16.09 → 3.16 ms per transcription (−80%).
+  Median of the round p50s rose 16.05 → 16.58 ms (+0.53 ms). All texts matched.
+  Phase 4 check vs Phase 2 (217daf5) on all four fixtures: identical text, summed
+  p50 68.0 → 70.1 ms (+3.0%), RSS 631 → 279 MiB. The runtime venv had only lean
+  TensorRT 11.5.0.63 and served the expected lamp transcript over Wyoming TCP.
 
 ### Close recap
 

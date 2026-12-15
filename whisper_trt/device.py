@@ -28,6 +28,19 @@ def _cudart() -> Any:
     return importlib.import_module("cuda.bindings.runtime")
 
 
+def configure_blocking_sync() -> None:
+    """Let the server thread sleep during CUDA stream waits.
+
+    Set the scheduling policy before the first device query creates a context.
+    Keep the process-wide change at server startup so applications embedding
+    the library retain control of their own CUDA scheduling policy.
+    """
+    cudart = _cudart()
+    (err,) = cudart.cudaSetDeviceFlags(cudart.cudaDeviceScheduleBlockingSync)
+    if err != cudart.cudaError_t.cudaSuccess:
+        logger.warning("Could not enable blocking CUDA waits (%s)", err)
+
+
 def _compute_capability() -> tuple[int, int]:
     """Return (major, minor) of the current CUDA device.
 
