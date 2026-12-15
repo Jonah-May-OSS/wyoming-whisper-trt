@@ -22,7 +22,7 @@ freed is room for a larger model, which matters most on unified-memory Jetson.
   Phase 6, which only makes it torch-free if JetPack allows it).
 - Deleting the stale engine files on the lab PVC (separate, needs explicit OK).
 
-**Status:** Phase 1 of 6 — in progress (approved 2026-12-14)
+**Status:** Phase 3 of 6 — plan awaiting approval (Phase 2 closed 2026-12-15)
 
 ### Baseline and measured potential (lab k3s pod, 12 GB sm89 GPU, TRT 11.5.0.63, base.en kv_graph fp16, 2026-12-14)
 
@@ -300,6 +300,17 @@ whole-process RSS and VRAM recorded vs Phase 1.
   > `Builder.build_*`).
 
 ### Close recap
+
+Closed 2026-12-15. The server now loads and transcribes without torch, torch2trt or
+the `whisper` package: engines are stored in a plain zip with a JSON manifest instead
+of a torch pickle, and the tokenizer, mel spectrogram and engine runner are small
+in-repo pieces built on numpy and cuda-python. Transcripts match Phase 1 exactly, and
+on base.en the server uses 60% less RAM and 52% less GPU memory, and is ready 25%
+sooner. Beyond the plan, the mel spectrogram also runs on the GPU (0.75 ms vs 9.3 ms on
+CPU for a 30 s window), with the CPU path as a fallback. Building engines still needs
+torch; measuring a build showed TensorRT's builder, not torch2trt, holds the memory
+peaks, so loading the model once per build and a timing cache come before any rewrite
+(see Deferred).
 
 ---
 
