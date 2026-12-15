@@ -21,7 +21,7 @@ freed is room for a larger model, which matters most on unified-memory Jetson.
 - Jetson/iGPU getting the *lean* runtime (JetPack ships its own TensorRT; see
   Phase 6, which only makes it torch-free if JetPack allows it).
 
-**Status:** Phase 3 of 6 — plan awaiting approval (Phase 2 closed 2026-12-15)
+**Status:** Phase 4 of 6 — plan awaiting approval (Phase 3 T1 done; T2–T3 run after Phase 5, decided 2026-12-15)
 
 ### Baseline and measured potential (lab k3s pod, 12 GB sm89 GPU, TRT 11.5.0.63, base.en kv_graph fp16, 2026-12-14)
 
@@ -323,6 +323,12 @@ dependencies only; the slim images come in Phase 5). Check: the prototype passes
 `script/parity` against the Python runtime (identical text) and the benchmark
 script reproduces the table.
 
+**Decided (2026-12-15):** T1 is done now; T2–T3 wait until Phase 5 closes. The
+port's goal is a smaller image, RSS and CPU, not latency, and today the NVIDIA libraries
+(TensorRT 4.5 GB, 289 MiB RSS) dwarf the Python share (~150 MB, ≤170 MiB). After Phase
+4's lean runtime and Phase 5's slim image, re-run T1's breakdown and prototype Rust
+against that floor.
+
 **Decide:**
 - **Rust or Go (or both).** TensorRT has only a C++ API, so either needs a thin C
   shim (Rust via `cxx`/bindgen, Go via cgo). Recommend: measure the Python host
@@ -334,11 +340,28 @@ script reproduces the table.
 
 ### Tasks
 
-- [ ] **T1 — Profile the Python host path** on the Phase 2 torch-free runtime: per-step
+- [x] **T1 — Profile the Python host path** on the Phase 2 torch-free runtime: per-step
   Python/ctypes overhead vs GPU time (py-spy + CUDA events), mel and tokenizer
   cost, Wyoming handler overhead, idle RSS/CPU. Gives the upper bound any port
   could save.
-- [ ] **T2 — Prototype** (language per the decision) against the shipped engines
+  - Measured 2026-12-15 on the lab pod (RTX 3050, base.en fp16, lamp clip, 30 runs
+    after 5 warm-up): wall p50 38.8 ms, p99 39.2 ms. Time blocked on the GPU
+    (stream/event syncs plus the synchronous device-to-host copies) is 36.2 ms;
+    Python host time left exposed is **2.6 ms (6.6%)**, about 0.36 ms per decode
+    step (7 steps). Detokenize 0.02 ms, encoder enqueue 0.6 ms.
+  - RSS 531 MiB (peak 649 MiB); idle CPU 0.07%. CPU is ~100% of wall while
+    transcribing because CUDA spin-waits in the syncs, not Python work.
+  - So a Rust/Go port could save at most ~2.6 ms (~7%) of latency. The spin-wait
+    CPU can be cut in Python by setting blocking sync (`cudaDeviceScheduleBlockingSync`).
+  - Where the footprint is (what a port could remove): RSS 541 MiB after warm-up =
+    TensorRT libs 289 + GPU device maps 65 + CUDA libs 17 (371 MiB any language pays)
+    + heap/anon 136 (TensorRT host buffers and Python objects mixed) + Python
+    interpreter and extension `.so` files 23. So a port saves at most ~170 MiB (31%),
+    likely less. Image: the venv is 11 GB, of which tensorrt_libs 4.5 GB + nvidia
+    3.0 GB; Python, numpy and cuda-python are ~100-150 MB of it. torch/triton
+    (2.2 GB) are build-only and go in Phase 5. The NVIDIA libraries are the image
+    floor for any language until Phase 4's lean runtime shrinks them.
+- [ ] **T2 — Prototype** (after Phase 5; language per the decision) against the shipped engines
   and `manifest.json`.
 - [ ] **T3 — Benchmark** both under the same clips/runs, ABAB order, and write the
   comparison with a go/no-go recommendation.
