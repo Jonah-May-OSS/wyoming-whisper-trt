@@ -183,17 +183,17 @@ Phase 1. Check: `.venv/bin/python script/parity --ref <Phase 1 ckpt> --new <new 
 identical, and `python -c "import wyoming_whisper_trt.__main__, sys; assert not {'torch','torch2trt','whisper'} & sys.modules.keys()"`;
 whole-process RSS and VRAM recorded vs Phase 1.
 
-**Decide:**
+**Decided** (2026-12-14, all three as recommended; reasons in `docs/decisions.md`):
 - **Checkpoint format.** Today it is a torch pickle (`torch.load(..., weights_only=True)`,
-  `whisper_trt/model.py:1807`). Recommend: an uncompressed zip (or directory)
+  `whisper_trt/model.py:1807`). Decided: an uncompressed zip (or directory)
   holding `manifest.json` (dims, version, decoder mode, engine names, TRT version,
   VC flag) plus one `.engine` file per engine. No pickle at all, so it is also
   safer than today, and engines can be mmapped/streamed into deserialize.
-- **Mel spectrogram on CPU (numpy) vs a small TRT engine.** Recommend: numpy on CPU
+- **Mel spectrogram on CPU (numpy) vs a small TRT engine.** Decided: numpy on CPU
   first (real-FFT over ≤30 s is a few ms; audio already arrives as numpy from
   `handler.py:33-87`); move to an engine only if T3's timing says it is on the
   critical path.
-- **CUDA access.** Recommend: `cuda-python` (`cuda.bindings.runtime`) for streams,
+- **CUDA access.** Decided: `cuda-python` (`cuda.bindings.runtime`) for streams,
   `cudaMalloc`, pinned host buffers, events and stream-capture graphs. It was
   already used for the lean A/B and is small.
 
@@ -220,6 +220,10 @@ whole-process RSS and VRAM recorded vs Phase 1.
   checkpoint's child runs from its own checkout (and its own `PYTHONPATH`), since new
   code can't read the old format. The Phase 1 close used a pod-only patch for this.
   Check: parity of the Phase 1 tree against itself via two trees reports OK.
+  - *In progress:* flags added; each child runs `<tree>/script/parity` from the tree with the
+    tree and its `torch2trt` submodule first on `PYTHONPATH`, and `--ref`/`--new` are
+    resolved before children change directory. Unit tests cover the launch
+    (`tests/test_parity_trees.py`). The GPU check (Phase 1 tree vs itself) is still to run.
 - [ ] **T1 — Checkpoint converter + reader** (`whisper_trt/ckpt.py`): write the new
   format from the builder; read it with no torch. Stream engines into deserialize
   rather than holding every engine's bytes at once: the Phase 1 load peak is 389 MiB

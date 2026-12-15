@@ -10,12 +10,18 @@ fixed-width table.
 
 Example:
     .venv/bin/python script/parity --ref old.pth --new new.pth
+
+When the two checkpoints come from different code (a format change, say), give
+each side its own checkout with ``--ref-tree`` / ``--new-tree``: that side's
+child then runs the tree's own copy of this script, from the tree, with the tree
+(and its ``torch2trt`` submodule) first on ``PYTHONPATH``.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 import subprocess
 import sys
@@ -185,18 +191,45 @@ def _run_single(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_child(
+def _child_launch(
+    tree: Path | None,
     ckpt: Path,
     clips: list[Path],
     model: str,
     language: str,
     runs: int,
     out: Path,
-) -> dict[str, Any]:
-    """Run one measurement child and return its JSON payload."""
+) -> tuple[list[str], Path, dict[str, str] | None]:
+    """Build the command, working directory and environment for one child.
+
+    With no tree the child is this file, run from this checkout with the
+    inherited environment.  With a tree it is that tree's ``script/parity``
+    (falling back to this file if the tree predates it), run from the tree
+    with the tree and its ``torch2trt`` submodule ahead of ``PYTHONPATH``.
+    """
+    script = Path(__file__).resolve()
+    cwd = PROGRAM_DIR
+    env: dict[str, str] | None = None
+    if tree is not None:
+        cwd = tree.resolve()
+        tree_script = cwd / "script" / "parity"
+        if tree_script.is_file():
+            script = tree_script
+        else:
+            print(
+                f"{cwd} has no script/parity; using this checkout's harness",
+                file=sys.stderr,
+            )
+        paths = [str(cwd)]
+        if (cwd / "torch2trt" / "torch2trt" / "__init__.py").is_file():
+            paths.append(str(cwd / "torch2trt"))
+        inherited = os.environ.get("PYTHONPATH")
+        if inherited:
+            paths.append(inherited)
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(paths)}
     cmd = [
         sys.executable,
-        str(Path(__file__).resolve()),
+        str(script),
         "--single",
         str(ckpt),
         "--out",
@@ -210,7 +243,21 @@ def _run_child(
         "--clips",
         *[str(c) for c in clips],
     ]
-    subprocess.run(cmd, check=True, cwd=PROGRAM_DIR)
+    return cmd, cwd, env
+
+
+def _run_child(
+    tree: Path | None,
+    ckpt: Path,
+    clips: list[Path],
+    model: str,
+    language: str,
+    runs: int,
+    out: Path,
+) -> dict[str, Any]:
+    """Run one measurement child and return its JSON payload."""
+    cmd, cwd, env = _child_launch(tree, ckpt, clips, model, language, runs, out)
+    subprocess.run(cmd, check=True, cwd=cwd, env=env)
     return json.loads(Path(out).read_text())
 
 
@@ -236,6 +283,7 @@ def _merge_round(side: SideResults, payload: dict[str, Any]) -> None:
 
 def _collect(
     ckpts: tuple[Path, Path],
+    trees: tuple[Path | None, Path | None],
     clips: list[Path],
     model: str,
     language: str,
@@ -246,9 +294,11 @@ def _collect(
     sides = (SideResults(), SideResults())
     with tempfile.TemporaryDirectory() as tmp:
         for i in range(rounds):
-            for j, (ckpt, side) in enumerate(zip(ckpts, sides, strict=True)):
+            for j, (ckpt, tree, side) in enumerate(
+                zip(ckpts, trees, sides, strict=True)
+            ):
                 out = Path(tmp) / f"round-{i}-{j}.json"
-                payload = _run_child(ckpt, clips, model, language, runs, out)
+                payload = _run_child(tree, ckpt, clips, model, language, runs, out)
                 _merge_round(side, payload)
     return sides
 
@@ -324,6 +374,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--ref", type=Path, help="reference checkpoint")
     parser.add_argument("--new", type=Path, help="candidate checkpoint")
+    parser.add_argument(
+        "--ref-tree",
+        type=Path,
+        default=None,
+        help="checkout whose code loads --ref (default: this one)",
+    )
+    parser.add_argument(
+        "--new-tree",
+        type=Path,
+        default=None,
+        help="checkout whose code loads --new (default: this one)",
+    )
     parser.add_argument("--model", default=DEFAULT_MODEL, help="model name")
     parser.add_argument("--language", default=DEFAULT_LANGUAGE, help="language code")
     parser.add_argument(
@@ -381,6 +443,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"--eval-dir is not a directory: {args.eval_dir}", file=sys.stderr)
         return 2
 
+    for flag, tree in (("--ref-tree", args.ref_tree), ("--new-tree", args.new_tree)):
+        if tree is not None and not tree.is_dir():
+            print(f"{flag}: not a directory: {tree}", file=sys.stderr)
+            return 2
+
+    # Children of a tree run from that tree, so relative paths must be fixed here.
+    args.ref, args.new = args.ref.resolve(), args.new.resolve()
+    args.ref_tree = args.ref_tree.resolve() if args.ref_tree else None
+    args.new_tree = args.new_tree.resolve() if args.new_tree else None
+
     clips = [c.resolve() for c in _resolve_clips(args)]
     missing = [str(c) for c in clips if not Path(c).exists()]
     if missing:
@@ -388,7 +460,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     ref, new = _collect(
-        (args.ref.resolve(), args.new.resolve()),
+        (args.ref, args.new),
+        (args.ref_tree, args.new_tree),
         clips,
         args.model,
         args.language,
@@ -413,6 +486,10 @@ def main(argv: list[str] | None = None) -> int:
                     "runs": args.runs,
                     "rounds": args.rounds,
                     "clips": [str(c) for c in clips],
+                    "trees": {
+                        "ref": str(args.ref_tree) if args.ref_tree else None,
+                        "new": str(args.new_tree) if args.new_tree else None,
+                    },
                     "ref": ref.__dict__,
                     "new": new.__dict__,
                     "totals_p50_ms": {
