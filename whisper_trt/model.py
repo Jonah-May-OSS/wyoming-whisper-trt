@@ -45,7 +45,7 @@ import torch
 import whisper.audio
 from torch import nn
 from whisper import load_model
-from whisper.model import LayerNorm, ModelDimensions, Tensor, disable_sdpa
+from whisper.model import LayerNorm, Tensor, disable_sdpa
 
 import torch2trt
 
@@ -99,7 +99,7 @@ def _looks_like_build_oom(message: str) -> bool:
     return any(marker in lowered for marker in _OOM_BUILD_MARKERS)
 
 
-def timing_cache_path() -> Path:
+def timing_cache_path(directory: Path | None = None) -> Path:
     """Where TensorRT keeps tactic timings between engine builds.
 
     One file per GPU architecture and TensorRT version: TensorRT rejects a
@@ -108,7 +108,7 @@ def timing_cache_path() -> Path:
     A warm cache cut a base.en rebuild from ~100 s to 44 s and peak host RSS
     by ~700 MiB, with the same engines and latency.
     """
-    return get_cache_dir() / (
+    return (directory if directory is not None else get_cache_dir()) / (
         f"timing_{get_device_arch_tag()}_trt{tensorrt.__version__}.cache"
     )
 
@@ -135,7 +135,11 @@ def engine_builder_flags() -> tuple[str, ...]:
 
 
 def _torch2trt_convert(
-    module: nn.Module, inputs: list[torch.Tensor], **kwargs: Any
+    module: nn.Module,
+    inputs: list[torch.Tensor],
+    *,
+    cache_dir: Path | None = None,
+    **kwargs: Any,
 ) -> Any:
     """Convert a Torch module to TensorRT with runtime validation."""
     converter = getattr(torch2trt, "torch2trt", None)
@@ -146,7 +150,7 @@ def _torch2trt_convert(
     if "timing_cache_path" not in kwargs and _accepts_keyword(
         converter, "timing_cache_path"
     ):
-        kwargs["timing_cache_path"] = timing_cache_path()
+        kwargs["timing_cache_path"] = timing_cache_path(cache_dir)
     if "builder_flags" not in kwargs and _accepts_keyword(converter, "builder_flags"):
         kwargs["builder_flags"] = ENGINE_BUILDER_FLAGS
     workspace_mb = int(kwargs.get("max_workspace_size", 0)) >> 20
@@ -201,7 +205,7 @@ def _reclaim_memory() -> None:
       only grows. No-op off Linux/glibc.
 
     Only already-free memory is released, so live modules and trace inputs are
-    safe. Called between build phases and before each convert.
+    safe. Called between build phases.
     """
     gc.collect()
     if torch.cuda.is_available():
@@ -432,7 +436,11 @@ class EngineBuilder(BuildSettings):
     """
 
     model: str
-    _dims: ModelDimensions | None = None
+
+    def __init__(self, directory: Path) -> None:
+        """Keep weights and the tactic cache local to one checkpoint build."""
+        self.cache_dir = directory
+        self.base = load_model(self.model).cuda().eval()
 
     @classmethod
     def _effective_workspace(cls) -> int:
@@ -469,19 +477,6 @@ class EngineBuilder(BuildSettings):
         return clamped
 
     @classmethod
-    @torch.no_grad()
-    def _load_model_once(cls) -> ModelDimensions:
-        """Cache the base Whisper model's dimensions (loaded on CPU).
-
-        Only ``.dims`` (plain metadata) is needed here, so the model is never
-        moved to the GPU — a ``.cuda()`` here would reserve a full model's worth
-        of VRAM in torch's cache just to read shapes, starving the build.
-        """
-        if cls._dims is None:
-            cls._dims = load_model(cls.model).dims
-        return cls._dims
-
-    @classmethod
     def _decoder_fp16(cls) -> bool:
         """Whether decoder engines build in FP16.
 
@@ -491,44 +486,40 @@ class EngineBuilder(BuildSettings):
         """
         return cls.fp16_mode or cls.quant_mode == "int8"
 
-    @classmethod
     @torch.no_grad()
-    def build_cross_kv_engine(cls) -> Any:
+    def build_cross_kv_engine(self) -> Any:
         """Build the engine that projects encoder features to cross K/V once."""
-        dims = cls._load_model_once()
-        model_inst = load_model(cls.model).cuda().eval()
-        module = CrossKVProjector(model_inst.decoder.blocks)
+        dims = self.base.dims
+        module = CrossKVProjector(self.base.decoder.blocks)
         xa = torch.randn(1, dims.n_audio_ctx, dims.n_audio_state).cuda()
         # disable_sdpa is unnecessary here (no attention is computed) but keeps
         # the trace on whisper's plain Linear projections.
-        _reclaim_memory()
         with disable_sdpa():
             return _torch2trt_convert(
                 module,
                 [xa],
+                cache_dir=self.cache_dir,
                 use_onnx=True,
                 int8_mode=False,
                 input_names=["xa"],
                 output_names=["cross_kv"],
-                max_workspace_size=cls._effective_workspace(),
-                fp16_mode=cls._decoder_fp16(),
-                log_level=_trt_log_level(cls.verbose),
+                max_workspace_size=self._effective_workspace(),
+                fp16_mode=self._decoder_fp16(),
+                log_level=_trt_log_level(self.verbose),
             )
 
-    @classmethod
     @torch.no_grad()
-    def build_prefill_engine(cls) -> Any:
+    def build_prefill_engine(self) -> Any:
         """Build the prompt-prefill engine: token ids in, first token out.
 
         Runs :class:`FusedPrefillDecoder`. The prompt length (axis 1 of
         ``tokens``, axis 3 of the emitted cache) is dynamic from 1 to
         ``n_text_ctx``.
         """
-        dims = cls._load_model_once()
-        model_inst = load_model(cls.model).cuda().eval()
+        dims = self.base.dims
         n_text_ctx = dims.n_text_ctx
         module = FusedPrefillDecoder(
-            model_inst.decoder, dims.n_text_head, n_text_ctx
+            self.base.decoder, dims.n_text_head, n_text_ctx
         ).cuda()
 
         n_layers = dims.n_text_layer
@@ -539,26 +530,28 @@ class EngineBuilder(BuildSettings):
         tokens = torch.zeros(1, opt_len, dtype=torch.long).cuda()
         cross_kv = torch.randn(2, n_layers, 1, n_audio_ctx, n_state).cuda()
 
-        _reclaim_memory()
         with disable_sdpa():
             return _torch2trt_convert(
                 module,
                 [tokens, cross_kv],
+                cache_dir=self.cache_dir,
                 use_onnx=True,
                 int8_mode=False,
                 min_shapes=[(1, 1), (2, n_layers, 1, n_audio_ctx, n_state)],
                 opt_shapes=[(1, opt_len), (2, n_layers, 1, n_audio_ctx, n_state)],
                 max_shapes=[(1, n_text_ctx), (2, n_layers, 1, n_audio_ctx, n_state)],
+                # Prefill runs once per prompt. Limit its tactic search while
+                # keeping the default search for the repeated decoder step.
+                builder_optimization_level=2,
                 input_names=["tokens", "cross_kv"],
                 output_names=["next_token", "self_kv", "logits", "sot_logits"],
-                max_workspace_size=cls._effective_workspace(),
-                fp16_mode=cls._decoder_fp16(),
-                log_level=_trt_log_level(cls.verbose),
+                max_workspace_size=self._effective_workspace(),
+                fp16_mode=self._decoder_fp16(),
+                log_level=_trt_log_level(self.verbose),
             )
 
-    @classmethod
     @torch.no_grad()
-    def build_decoder_step_graph_engine(cls) -> Any:
+    def build_decoder_step_graph_engine(self) -> Any:
         """Build the fixed-capacity, CUDA-graph-friendly decoder-step engine.
 
         It declares no dynamic axis at all: the self-attention cache always arrives at its full capacity
@@ -574,11 +567,10 @@ class EngineBuilder(BuildSettings):
         :class:`FusedGraphDecoderStep`), so the replayed graph around it is
         only the engine, the cache scatter and the position/token update.
         """
-        dims = cls._load_model_once()
-        model_inst = load_model(cls.model).cuda().eval()
+        dims = self.base.dims
         capacity = dims.n_text_ctx
         module = FusedGraphDecoderStep(
-            model_inst.decoder, dims.n_text_head, capacity
+            self.base.decoder, dims.n_text_head, capacity
         ).cuda()
 
         n_layers = dims.n_text_layer
@@ -592,45 +584,42 @@ class EngineBuilder(BuildSettings):
         self_kv = torch.randn(2, n_layers, 1, capacity, n_state).cuda()
         cross_kv = torch.randn(2, n_layers, 1, n_audio_ctx, n_state).cuda()
 
-        _reclaim_memory()
         with disable_sdpa():
             return _torch2trt_convert(
                 module,
                 [token, pos, self_kv, cross_kv],
+                cache_dir=self.cache_dir,
                 use_onnx=True,
                 int8_mode=False,
                 input_names=["token", "pos", "self_kv", "cross_kv"],
                 output_names=["next_token", "new_self_kv", "logits"],
-                max_workspace_size=cls._effective_workspace(),
-                fp16_mode=cls._decoder_fp16(),
-                log_level=_trt_log_level(cls.verbose),
+                max_workspace_size=self._effective_workspace(),
+                fp16_mode=self._decoder_fp16(),
+                log_level=_trt_log_level(self.verbose),
             )
 
-    @classmethod
     @torch.no_grad()
-    def build_audio_encoder_engine(cls) -> Any:
+    def build_audio_encoder_engine(self) -> Any:
         """Build and return a TensorRT audio encoder engine."""
-        dims = cls._load_model_once()
-        model_inst = load_model(cls.model).cuda().eval()
+        dims = self.base.dims
         encoder_module = _AudioEncoderEngine(
-            model_inst.encoder.conv1,
-            model_inst.encoder.conv2,
-            model_inst.encoder.blocks,
-            model_inst.encoder.ln_post,
+            self.base.encoder.conv1,
+            self.base.encoder.conv2,
+            self.base.encoder.blocks,
+            self.base.encoder.ln_post,
         )
         n_frames = dims.n_audio_ctx * 2
         x = torch.randn(1, dims.n_mels, n_frames).cuda()
         positional_embedding = cast(
             torch.Tensor,
-            model_inst.encoder.positional_embedding,
+            self.base.encoder.positional_embedding,
         )
         if not positional_embedding.is_cuda:
             positional_embedding = positional_embedding.cuda()
         positional_embedding = positional_embedding.detach()
-        int8_mode = cls.quant_mode == "int8"
+        int8_mode = self.quant_mode == "int8"
         # Trace through whisper's manual-attention path (not SDPA) for the
         # same reason as build_text_decoder_engine.
-        _reclaim_memory()
         # Explicit quantization: torch2trt rewrites the exported ONNX graph with
         # Q/DQ pairs calibrated on these mels, so the graph — not a builder flag
         # TensorRT is free to ignore — is what makes the engine INT8. Real speech
@@ -644,6 +633,7 @@ class EngineBuilder(BuildSettings):
             return _torch2trt_convert(
                 encoder_module,
                 [x, positional_embedding],
+                cache_dir=self.cache_dir,
                 use_onnx=True,
                 int8_mode=int8_mode,
                 int8_calib_dataset=int8_calib_dataset,
@@ -658,7 +648,7 @@ class EngineBuilder(BuildSettings):
                 ],
                 input_names=["x", "positional_embedding"],
                 output_names=["output"],
-                max_workspace_size=cls._effective_workspace(),
+                max_workspace_size=self._effective_workspace(),
                 # Keep the residual adds and layer norms out of INT8. They
                 # carry the accumulated activations, whose outliers set an
                 # enormous per-tensor range -- the worst scale measured was
@@ -680,41 +670,27 @@ class EngineBuilder(BuildSettings):
                 # Everything left unquantized is cast to FP16 in the same
                 # quantizer pass, so an int8 encoder is INT8-where-quantized,
                 # FP16 elsewhere.
-                fp16_mode=cls.fp16_mode or int8_mode,
-                log_level=_trt_log_level(cls.verbose),
+                fp16_mode=self.fp16_mode or int8_mode,
+                log_level=_trt_log_level(self.verbose),
             )
 
-    @classmethod
     @torch.no_grad()
-    def get_audio_encoder_extra_state(cls, model_inst: Any = None) -> dict[str, Any]:
-        """Return non-engine audio-encoder state needed at runtime.
-
-        Pass an already-loaded (CPU) model to reuse it; otherwise one is loaded.
-        """
-        if model_inst is None:
-            model_inst = load_model(cls.model)
-        return {"positional_embedding": model_inst.encoder.positional_embedding}
-
-    @classmethod
-    @torch.no_grad()
-    def _build_decoder_engines(cls) -> dict[str, Any]:
+    def _build_decoder_engines(self) -> dict[str, Any]:
         """Build the three cached-decode engines ("kv_graph")."""
-        mode = cls.effective_decoder_mode()
+        mode = self.effective_decoder_mode()
         if mode not in _ENGINE_SCHEMA:
             raise RuntimeError(
                 f"Unknown decoder_mode '{mode}'. "
                 f"Valid options: {list(_ENGINE_SCHEMA.keys())}"
             )
-        # Build sequentially, reclaiming each engine's host-side build buffers
-        # (ONNX protobuf, TRT parser/builder) before the next load_model, so a
-        # finished engine's memory doesn't overlap the next engine's
-        # model-sized load transient and inflate the peak.
-        engines = {"cross_kv": cls.build_cross_kv_engine().state_dict()}
+        # Release the parser and ONNX graph between exports. Only the shared
+        # weights and serialized plans need to survive each conversion.
+        engines = {"cross_kv": self.build_cross_kv_engine().state_dict()}
         _reclaim_memory()
-        engines["prefill"] = cls.build_prefill_engine().state_dict()
+        engines["prefill"] = self.build_prefill_engine().state_dict()
         _reclaim_memory()
         engines["decoder_step_graph"] = (
-            cls.build_decoder_step_graph_engine().state_dict()
+            self.build_decoder_step_graph_engine().state_dict()
         )
         _reclaim_memory()
         return engines
@@ -724,29 +700,20 @@ class EngineBuilder(BuildSettings):
     def build(cls, output_path: str, verbose: bool = False) -> None:
         """Build and persist a TensorRT checkpoint for this Whisper variant."""
         BuildSettings.verbose = verbose
-        # Harvest all non-engine state (dims + the small decoder/encoder
-        # tensors) from a single up-front model load while host RAM is still
-        # free, then release the model before the memory-heavy engine builds.
-        # Previously each extra-state read did its own full-model load, and the
-        # audio one ran after every engine was built and held for the
-        # checkpoint — a model-sized host transient on top of the peak that
-        # OOM-killed RAM-constrained hosts. ``del base`` frees the bulk weights;
-        # the small harvested tensors are kept alive by the dicts below.
-        base = load_model(cls.model)
-        cls._dims = base.dims  # cache so the build methods don't reload for dims
+        builder = cls(Path(output_path).parent)
+        _reclaim_memory()
         meta: dict[str, Any] = {
             "whisper_trt_version": __version__,
-            "dims": asdict(base.dims),
+            "dims": asdict(builder.base.dims),
             "decoder_mode": cls.effective_decoder_mode(),
             "tensorrt_version": str(tensorrt.__version__),
             "builder_flags": list(engine_builder_flags()),
         }
-        pos = cls.get_audio_encoder_extra_state(base)["positional_embedding"]
+        pos = cast(torch.Tensor, builder.base.encoder.positional_embedding)
         arrays = {_POS_EMBED_ARRAY: pos.detach().cpu().numpy()}
-        del base, pos
-        _reclaim_memory()
-        engines = cls._build_decoder_engines()
-        engines["audio_encoder"] = cls.build_audio_encoder_engine().state_dict()
+        engines = builder._build_decoder_engines()
+        engines["audio_encoder"] = builder.build_audio_encoder_engine().state_dict()
+        del builder, pos
         _reclaim_memory()
         # Write beside the target and rename into place, so a build killed
         # mid-write (OOM, pod eviction) never leaves a truncated checkpoint at
