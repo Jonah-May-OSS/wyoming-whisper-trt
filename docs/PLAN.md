@@ -20,9 +20,8 @@ freed is room for a larger model, which matters most on unified-memory Jetson.
   protocol surface.
 - Jetson/iGPU getting the *lean* runtime (JetPack ships its own TensorRT; see
   Phase 6, which only makes it torch-free if JetPack allows it).
-- Deleting the stale engine files on the lab PVC (separate, needs explicit OK).
 
-**Status:** Phase 1 of 6 — in progress (approved 2026-12-14)
+**Status:** Phase 3 of 6 — plan awaiting approval (Phase 2 closed 2026-12-15)
 
 ### Baseline and measured potential (lab k3s pod, 12 GB sm89 GPU, TRT 11.5.0.63, base.en kv_graph fp16, 2026-12-14)
 
@@ -301,6 +300,17 @@ whole-process RSS and VRAM recorded vs Phase 1.
 
 ### Close recap
 
+Closed 2026-12-15. The server now loads and transcribes without torch, torch2trt or
+the `whisper` package: engines are stored in a plain zip with a JSON manifest instead
+of a torch pickle, and the tokenizer, mel spectrogram and engine runner are small
+in-repo pieces built on numpy and cuda-python. Transcripts match Phase 1 exactly, and
+on base.en the server uses 60% less RAM and 52% less GPU memory, and is ready 25%
+sooner. Beyond the plan, the mel spectrogram also runs on the GPU (0.75 ms vs 9.3 ms on
+CPU for a 30 s window), with the CPU path as a fallback. Building engines still needs
+torch; measuring a build showed TensorRT's builder, not torch2trt, holds the memory
+peaks, so loading the model once per build and a timing cache come before any rewrite
+(see Deferred).
+
 ---
 
 ## Phase 3: Rust/Go vs Python benchmark on the slimmed stack
@@ -358,6 +368,16 @@ only the full wheel exists) and runs engines built with `VERSION_COMPATIBLE` +
 - [ ] **T4 — Lean latency at scale**: re-check `tensorrt-lean` step latency at long
   context and on a larger model (only base.en was measured). Check: parity vs the full
   runtime within +3% p50.
+- [ ] **T5 — Drop the torch runtime class** in `model.py`: port its tests to
+  `inference.WhisperTRT` (test_decode_tokens, test_no_speech_position,
+  test_pipelined_decode, test_wyoming_whisper_trt:171, test_decode_stream_sync), then
+  delete the class; the builder keeps only what it needs. Check: full pytest passes and
+  `grep -n "class WhisperTRT" whisper_trt/model.py` finds nothing.
+- [ ] **T6 — Faster engine builds**: load the Whisper checkpoint once per build
+  instead of 5 times (~3.4 s of 24.9 s on base.en) and add a TensorRT timing cache
+  stored next to the engine. Check: a base.en fp16 build on the pod is at least 3 s
+  faster cold and faster again on a rebuild, with peak RSS no higher; parity unchanged.
+  Decide on a torch-free (Rust) builder only after this.
 
 ### Close recap
 
@@ -418,10 +438,4 @@ Recommend after, so the x86 path is proven first.
 
 ## Deferred
 
-- Delete the stale engine checkpoints on the lab PVC — needs explicit approval.
-- Delete the torch runtime class in `model.py` once its tests are ported to
-  `inference.WhisperTRT` (test_decode_tokens, test_no_speech_position,
-  test_pipelined_decode, test_wyoming_whisper_trt:171, test_decode_stream_sync).
-- Engine build (from T5): `whisper.load_model` runs 5 times per base.en build (the 4
-  extra calls cost ~3.4 s of 24.9 s); load the checkpoint once and reuse it. Add a TensorRT timing cache so
-  rebuilds skip tactic timing. Do these before deciding on a torch-free (Rust) builder.
+- None.
