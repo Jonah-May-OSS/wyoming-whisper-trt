@@ -75,6 +75,24 @@ def test_log_mel_matches_whisper(name: str, padding: int, n_mels: int) -> None:
     np.testing.assert_allclose(ours, ref, rtol=0, atol=2e-4)
 
 
+@pytest.mark.parametrize("n_mels", [80, 128])
+@pytest.mark.parametrize("padding", [1, 199, 200, 201, 360, 1000, audio.N_SAMPLES])
+@pytest.mark.parametrize("length", [1000, 1040, 1201, 16000, 47842])
+def test_skipping_padding_frames_changes_nothing(
+    length: int, padding: int, n_mels: int
+) -> None:
+    """Frames inside the zero padding skip the FFT; padding=0 on the same
+    pre-padded samples runs every frame. Only BLAS rounding may differ (an ulp
+    or two), far inside the 2e-4 whisper-parity tolerance above."""
+    rng = np.random.default_rng(length)
+    samples = (rng.standard_normal(length) * 0.1).astype(np.float32)
+
+    fast = audio.log_mel_spectrogram(samples, n_mels, padding=padding)
+    full = audio.log_mel_spectrogram(np.pad(samples, (0, padding)), n_mels)
+
+    np.testing.assert_allclose(fast, full, rtol=0, atol=1e-6)
+
+
 def test_frame_count_and_padding() -> None:
     out = audio.log_mel_spectrogram(
         np.zeros(16000, np.float32), padding=audio.N_SAMPLES

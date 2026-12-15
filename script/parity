@@ -149,7 +149,7 @@ def _meminfo() -> tuple[float | None, float | None]:
 def _run_single(args: argparse.Namespace) -> int:
     """Child mode: time one checkpoint over the given clips, write JSON."""
     sys.path.insert(0, str(PROGRAM_DIR))
-    from whisper_trt.model import load_trt_model
+    from whisper_trt.inference import load_trt_model
 
     runs = args.runs
 

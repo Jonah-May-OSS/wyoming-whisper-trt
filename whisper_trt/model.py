@@ -25,14 +25,11 @@
 # builders, and the loader; the decode modules themselves live in _decoder.py.
 # It runs a little over the default line cap as a cohesive unit.
 
-import ctypes
-import ctypes.util
 import gc
 import importlib.resources
 import inspect
 import logging
 import os
-import re
 import sys
 import tempfile
 import time
@@ -40,7 +37,7 @@ import wave
 
 if sys.platform != "win32":  # Windows cannot unlink an open file anyway.
     import fcntl
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -58,6 +55,7 @@ from whisper.tokenizer import TO_LANGUAGE_CODE, Tokenizer
 
 import torch2trt
 
+from . import device
 from .__version__ import __version__
 from ._decoder import (
     CrossKVProjector,
@@ -67,9 +65,17 @@ from ._decoder import (
     FusedPrefillDecoder,
     TextDecoderTRTKVGraph,
 )
-from .cache import get_cache_dir, make_cache_dir
+from .cache import get_cache_dir
 from .ckpt import Checkpoint, CheckpointFormatError, write_checkpoint
+from .device import get_device_arch_tag
 from .errors import EngineContextError, IncompatibleEngineError
+from .settings import (
+    _BUILD_MEMORY_RESERVE_MB,
+    _ENGINE_SCHEMA,
+    _MIN_WORKSPACE_MB,
+    _WORKSPACE_VRAM_FRACTION,
+    BuildSettings,
+)
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
@@ -143,38 +149,6 @@ class SupportsNoSpeech(Protocol):
 
     @property
     def no_speech(self) -> int: ...
-
-
-def get_device_arch_tag() -> str:
-    """Return a cache tag for the CUDA device this process will actually use.
-
-    TensorRT plans are tied to the compute capability they were built on, so
-    the tag becomes part of the engine filename: a plan built on an sm_86 GPU
-    can never be picked up on an sm_89 one, even when both share a cache
-    directory. Derived from the device torch selects rather than from
-    ``nvidia-smi``, whose ordering need not match CUDA's on mixed multi-GPU
-    hosts.
-    """
-    try:
-        if not torch.cuda.is_available():
-            return "smunknown"
-        major, minor = torch.cuda.get_device_capability()
-    except (RuntimeError, AssertionError) as err:  # pragma: no cover - driver dependent
-        logger.debug("Could not query CUDA compute capability: %s", err)
-        return "smunknown"
-    return f"sm{major}{minor}"
-
-
-def get_trt_version_tag() -> str:
-    """Return a cache tag for the exact TensorRT version in use.
-
-    Engines are built without ``VERSION_COMPATIBLE``, so a plan is loadable only
-    by the TensorRT build that produced it — not merely the same major version.
-    The full version therefore goes in the filename, so any upgrade (including a
-    patch) quietly builds a new engine instead of failing to deserialize the old
-    one. Non-alphanumerics become underscores to keep the filename plain.
-    """
-    return "trt" + re.sub(r"[^0-9A-Za-z]+", "_", str(tensorrt.__version__))
 
 
 def _engine_state(ck: Checkpoint, name: str, plan: memoryview) -> dict[str, Any]:
@@ -314,7 +288,7 @@ def _torch2trt_convert(
     logger.debug(
         "Building TensorRT engine with a %d MiB workspace; %s.",
         workspace_mb,
-        _describe_free_vram(),
+        device.describe_free_vram(),
     )
     try:
         return _invoke_converter(converter, module, inputs, **kwargs)
@@ -323,7 +297,7 @@ def _torch2trt_convert(
             raise
         raise RuntimeError(
             "TensorRT could not build this engine within its workspace "
-            f"(workspace {workspace_mb} MiB; {_describe_free_vram()}). "
+            f"(workspace {workspace_mb} MiB; {device.describe_free_vram()}). "
             "TensorRT reports this as a missing implementation for a node, but "
             "the graph is supported -- tactic search did not have the memory "
             "it needed. The fix depends on which side is short:\n"
@@ -344,35 +318,6 @@ def _trt_log_level(verbose: bool) -> int:
     if logger_cls is None:
         raise RuntimeError("tensorrt.Logger is unavailable")
     return logger_cls.VERBOSE if verbose else logger_cls.ERROR
-
-
-def _describe_free_vram() -> str:
-    """Return a short human-readable free/total VRAM string for log messages."""
-    try:
-        free_bytes, total_bytes = torch.cuda.mem_get_info()
-    except (RuntimeError, AssertionError):
-        return "free VRAM unknown"
-    mib = 1 << 20
-    return f"{free_bytes // mib} MiB free of {total_bytes // mib} MiB"
-
-
-def _resolve_malloc_trim() -> Callable[[int], int] | None:
-    """Resolve glibc's ``malloc_trim`` once, or None when unavailable.
-
-    Only present on Linux/glibc; returns None on musl, macOS, Windows, etc.
-    """
-    libc_name = ctypes.util.find_library("c") or "libc.so.6"
-    try:
-        libc = ctypes.CDLL(libc_name)
-        trim = libc.malloc_trim
-    except (OSError, AttributeError):
-        return None
-    trim.argtypes = [ctypes.c_size_t]
-    trim.restype = ctypes.c_int
-    return trim
-
-
-_MALLOC_TRIM = _resolve_malloc_trim()
 
 
 def _reclaim_memory() -> None:
@@ -396,8 +341,7 @@ def _reclaim_memory() -> None:
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    if _MALLOC_TRIM is not None:
-        _MALLOC_TRIM(0)
+    device.trim_host_heap()
 
 
 # The audio encoder's positional embedding, the one non-engine tensor a
@@ -1043,145 +987,17 @@ class WhisperTRT(nn.Module):
         return tokenizer.decode([t for t in ids if t < tokenizer.eot]).strip()
 
 
-# Whisper variants whose encoder/decoder are large enough that the default
-# 1 GiB tactic-search budget is too tight: they build better (and avoid the
-# occasional build failure) with a more generous workspace. Used by
-# ``auto_workspace_mb`` to pick a default build-time scratch budget.
-LARGE_MODELS = frozenset({"large", "large-v2", "large-v3", "large-v3-turbo"})
+class WhisperTRTBuilder(BuildSettings):
+    """Factory for building TensorRT-backed Whisper checkpoints.
 
-# Per-engine workspace targets in MiB, before clamping to free VRAM.
-_LARGE_WORKSPACE_MB = 4096
-_DEFAULT_WORKSPACE_MB = 1024
-# The workspace is reserved *concurrently* with the rest of the build, so the
-# cap is taken over the VRAM left after setting aside a reserve for everything
-# else the build holds at the same time: the resident Whisper weights plus
-# TensorRT's constant/activation regions. Of that spare, the workspace may take
-# this fraction. Subtracting the reserve first is what prevents an OOM that the
-# old "fraction of total free VRAM" cap allowed — free VRAM is sampled before
-# the model is loaded, so a generous workspace would otherwise leave no room for
-# the weights + consts and the build would OOM mid-tactic-search anyway. The
-# floor still applies — going below it starves tactic selection and raises WER.
-_WORKSPACE_VRAM_FRACTION = 0.5
-_BUILD_MEMORY_RESERVE_MB = 2048
-_MIN_WORKSPACE_MB = 256
-
-
-def auto_workspace_mb(model_name: str) -> int:
-    """Choose a default TensorRT build-time workspace budget, in MiB.
-
-    Picks a target by model size — larger models get a more generous
-    tactic-search budget — then clamps it so the workspace leaves room for the
-    rest of the build. The clamp sets aside ``_BUILD_MEMORY_RESERVE_MB`` of the
-    currently-free VRAM for the resident weights and TensorRT's const/activation
-    regions, then lets the workspace take ``_WORKSPACE_VRAM_FRACTION`` of what
-    remains. This keeps a build from reserving so much scratch that the weights
-    and consts can no longer fit (which OOMs the build on a small GPU). Falls
-    back to the unclamped target when CUDA memory info is unavailable.
-
-    This only chooses the *default*; an explicit ``--max-workspace-mb`` always
-    takes precedence. The returned value is the build-time tactic-search
-    ceiling, not a runtime allocation — see ``WhisperTRTBuilder``.
-
-    Args:
-        model_name: The Whisper model name (e.g., "tiny", "base", "small",
-            "medium", "large-v2"). Determines the base workspace target, with
-            larger models receiving more generous budgets.
-
-    Returns:
-        int: The build-time workspace ceiling in MiB. Returns the model-size
-            target when CUDA memory info is unavailable (no device or not
-            initialized); otherwise returns the minimum of the target and a
-            VRAM-based cap, but never less than ``_MIN_WORKSPACE_MB``.
-
-    Raises:
-        RuntimeError: If ``torch.cuda.mem_get_info()`` is called but CUDA
-            runtime encounters an error (caught and handled by falling back
-            to the unclamped target).
-        AssertionError: If ``torch.cuda.mem_get_info()`` is called but CUDA
-            is not properly initialized (caught and handled by falling back
-            to the unclamped target).
+    The build options live on ``BuildSettings`` (torch-free, shared with the
+    runtime loader); set them there, not on this class, or the loader will not
+    see them.
     """
-    target = (
-        _LARGE_WORKSPACE_MB if model_name in LARGE_MODELS else _DEFAULT_WORKSPACE_MB
-    )
-    try:
-        free_bytes, _total = torch.cuda.mem_get_info()
-    except (RuntimeError, AssertionError):
-        # No CUDA device / not initialized: trust the model-size target.
-        return target
-    spare_mb = free_bytes / (1 << 20) - _BUILD_MEMORY_RESERVE_MB
-    cap_mb = int(_WORKSPACE_VRAM_FRACTION * spare_mb)
-    # Round the cap down to a whole number of _MIN_WORKSPACE_MB before it can
-    # reach the caller, because this value ends up in the engine cache
-    # filename (get_model_filename keys on it). Unrounded it tracks free VRAM
-    # continuously -- 3800 MiB free gives ws876, 3500 gives ws726 -- so two
-    # runs of the same build on the same machine disagree about the filename,
-    # the cache misses, and the run is forced into exactly the rebuild that
-    # needs the memory it is short of. Rounding down never asks for more than
-    # the clamp allows, and it takes a swing of a whole bucket to change the
-    # name.
-    cap_mb -= cap_mb % _MIN_WORKSPACE_MB
-    return max(_MIN_WORKSPACE_MB, min(target, cap_mb))
-
-
-class WhisperTRTBuilder:
-    """Factory for building and loading TensorRT-backed Whisper checkpoints."""
 
     model: str
-    fp16_mode: bool = False
-    quant_mode: str = "float32"  # Options: "float32", "float16", "int8"
-    # "kv" is the only decoder. "simple" (the single full-recompute engine) was
-    # retired in T5 and is accepted as an alias of "kv": measured on base.en,
-    # it saved 8 MiB over "kv" without the prefill engine and was ~30 % slower.
-    decoder_mode: str = "kv"
-    # Replay the per-token decoder step from a captured CUDA graph. On by
-    # default because the decode loop is host-launch-bound at every model size
-    # -- issuing the step costs about as much wall time as running it (measured
-    # 2.951 ms of a 2.960 ms step on small.en) -- and graph replay reissues the
-    # same launches for a few microseconds.
-    #
-    # A pure load-time switch: the fixed-capacity engines are the same either
-    # way, and with it off (--no-cuda-graphs) each step is enqueued directly
-    # instead of replayed.
-    cuda_graphs: bool = True
-    # Whether the CUDA-graph decoder loads the prompt-prefill engine. On by
-    # default. That engine holds a second copy of every decoder weight
-    # (measured: -108 MiB on base.en, -254 MiB on small.en when skipped;
-    # ~0.7 GB on medium, ~1.5 GB on large-v3 by weight size). Without it the
-    # graph decoder primes the cache by replaying its step once per prompt
-    # token: same transcripts, but slower (+1.5 ms on base.en, +5 ms on
-    # small.en per request on an RTX 4070 Ti). Turn it off
-    # (--no-prefill-engine) only when VRAM matters more than latency. The
-    # engine is still built and kept in the checkpoint, so this is a pure
-    # load-time switch.
-    load_prefill_engine: bool = True
-    # Per-engine TensorRT *build-time* scratch budget. This is a ceiling on the
-    # workspace a layer may use during tactic search, not a runtime allocation
-    # — TensorRT reserves only what each engine actually needs (well under this
-    # for these models), so it does not control resident VRAM. Keep it generous
-    # so TRT can pick its best tactics; starving it (measured at 64 MiB) picked
-    # worse tactics and raised WER. Lower via --max-workspace-mb only as an
-    # OOM escape hatch when building a very large model.
-    max_workspace_size: int = 1 << 30
-    # True when max_workspace_size came from --max-workspace-mb. An explicit
-    # budget is honoured as given; only the auto-selected one is re-clamped
-    # per engine (see _effective_workspace).
-    max_workspace_explicit: bool = False
-    verbose: bool = False
     _tokenizer: Tokenizer | None = None
     _dims: ModelDimensions | None = None
-
-    @classmethod
-    def effective_decoder_mode(cls) -> str:
-        """Resolve the user-facing mode to the mode that names the engines.
-
-        ``decoder_mode`` is what the user asks for ("kv", or the retired
-        alias "simple"). Both run the fixed-capacity "kv_graph" engines, with
-        or without CUDA graphs, so ``cuda_graphs`` no longer affects the
-        result.
-        The result keys the engine-schema tag and therefore the cache filename.
-        """
-        return _canonical_decoder_mode(cls.decoder_mode)
 
     @classmethod
     def _effective_workspace(cls) -> int:
@@ -1201,10 +1017,10 @@ class WhisperTRTBuilder:
         """
         if cls.max_workspace_explicit:
             return cls.max_workspace_size
-        try:
-            free_bytes, _total = torch.cuda.mem_get_info()
-        except (RuntimeError, AssertionError):
+        info = device.mem_get_info()
+        if info is None:
             return cls.max_workspace_size
+        free_bytes, _total = info
         spare_mb = free_bytes / (1 << 20) - _BUILD_MEMORY_RESERVE_MB
         cap_mb = max(_MIN_WORKSPACE_MB, int(_WORKSPACE_VRAM_FRACTION * spare_mb))
         clamped = min(cls.max_workspace_size, cap_mb << 20)
@@ -1213,30 +1029,9 @@ class WhisperTRTBuilder:
                 "Clamping workspace from %d MiB to %d MiB for this engine (%s).",
                 cls.max_workspace_size >> 20,
                 clamped >> 20,
-                _describe_free_vram(),
+                device.describe_free_vram(),
             )
         return clamped
-
-    @classmethod
-    def get_compute_type(cls) -> str:
-        """Return the effective compute type based on builder configuration.
-
-        Reconciles ``quant_mode`` and ``fp16_mode`` into a single canonical
-        string used to key on-disk engine filenames. Note that "int8" describes
-        the encoder only — the decoder always stays FP16 — and that the encoder
-        is INT8 in its quantized layers (convolutions and projections) and FP16
-        elsewhere; see ``build_audio_encoder_engine``.
-
-        Returns:
-            str: "int8" when ``quant_mode == "int8"``;
-                 "float16" when ``fp16_mode`` is True;
-                 "float32" otherwise.
-        """
-        if cls.quant_mode == "int8":
-            return "int8"
-        if cls.fp16_mode:
-            return "float16"
-        return "float32"
 
     @classmethod
     @torch.no_grad()
@@ -1493,7 +1288,7 @@ class WhisperTRTBuilder:
     @torch.no_grad()
     def build(cls, output_path: str, verbose: bool = False) -> None:
         """Build and persist a TensorRT checkpoint for this Whisper variant."""
-        cls.verbose = verbose
+        BuildSettings.verbose = verbose
         # Harvest all non-engine state (dims + the small decoder/encoder
         # tensors) from a single up-front model load while host RAM is still
         # free, then release the model before the memory-heavy engine builds.
@@ -1749,20 +1544,6 @@ class LargeV3TurboBuilder(WhisperTRTBuilder):
     model: str = "large-v3-turbo"
 
 
-MODEL_FILENAMES = {
-    "tiny.en": "tiny_en_trt.wtrt",
-    "base.en": "base_en_trt.wtrt",
-    "small.en": "small_en_trt.wtrt",
-    "tiny": "tiny_trt.wtrt",
-    "base": "base_trt.wtrt",
-    "small": "small_trt.wtrt",
-    "medium": "medium_trt.wtrt",
-    "large": "large_trt.wtrt",
-    "large-v2": "large_v2_trt.wtrt",
-    "large-v3": "large_v3_trt.wtrt",
-    "large-v3-turbo": "large_v3_turbo_trt.wtrt",
-}
-
 MODEL_BUILDERS = {
     "tiny.en": TinyEnBuilder,
     "base.en": BaseEnBuilder,
@@ -1776,308 +1557,3 @@ MODEL_BUILDERS = {
     "large-v3": LargeV3Builder,
     "large-v3-turbo": LargeV3TurboBuilder,
 }
-
-
-# Per-decoder-mode on-disk engine layout tag. Bump a value when that mode's
-# serialized layout changes so stale checkpoints are rebuilt rather than
-# mis-loaded; the two modes also get distinct tags so their caches never
-# collide. "kv5" was the three-engine KV-cached decoder with a dynamic-shape
-# step and "simple1" the single full-recompute engine (both retired in T5:
-# "kv" and "simple" now run the kvgraph engines); "kvgraph3" =
-# the fixed-capacity CUDA-graph step engine taking a token id and returning the
-# next one (kvgraph1 took and returned hidden states). kv5/kvgraph3 replaced
-# kv4/kvgraph2 when the prefill engine switched from hidden states to token
-# ids in, first token and sot logits out. kvgraph4 replaced kvgraph3 when the
-# graph checkpoint stopped carrying the torch embedding/LN tables
-# (``text_decoder_extra_state``), which its engines never read. Pre-schema
-# engines used no tag, so those files remain on disk untouched.
-_ENGINE_SCHEMA = {"kv_graph": "kvgraph4"}
-
-
-def _canonical_decoder_mode(mode: str) -> str:
-    """Map a user-facing decoder mode to the engine mode that names its files.
-
-    "kv" runs the "kv_graph" engines whether or not CUDA graphs are on.
-    "simple" is the retired single-engine decoder, kept as an alias so old
-    configs still start (the CLI also turns the prefill engine off for it).
-    """
-    return "kv_graph" if mode in ("kv", "simple") else mode
-
-
-def get_model_filename(
-    name: str,
-    quant_mode: str,
-    decoder_mode: str | None = None,
-    max_workspace_mb: int | None = None,
-) -> str:
-    """
-    Returns the compute-type- and decoder-mode-aware cached engine filename.
-
-    Each distinct compute type (float32, float16, int8), decoder engine
-    schema, workspace budget, and GPU architecture produces a separate cached
-    engine file, preventing silent reuse of an engine built under different
-    settings. The engine-schema tag additionally invalidates caches whose
-    serialized layout no longer matches the loader, the ``sm<cc>`` tag keeps
-    a plan built on one compute capability from being loaded on another (TRT
-    deserialize "incompatible device" error 6) even when several machines share
-    one cache directory, and the ``trt<version>`` tag does the same across
-    TensorRT builds, whose plans are only loadable by the exact version that
-    produced them.
-
-    Args:
-        name (str): The model name (e.g. "tiny", "base.en").
-        quant_mode (str): The quantization mode ("float32", "float16", or "int8").
-        decoder_mode (str | None): "kv_graph", or its aliases "kv" and the
-            retired "simple"; defaults to the builder's resolved mode
-            (``effective_decoder_mode``).
-        max_workspace_mb (int | None): Per-engine TensorRT workspace budget in MiB;
-            defaults to the builder's current ``max_workspace_size`` converted to MiB.
-
-    Returns:
-        str: Filename with the quant mode, schema, workspace, GPU architecture,
-            and TensorRT version embedded
-            (e.g. "tiny_trt_float16_kvgraph4_ws1024_sm89_trt11_2_1_2.wtrt").
-
-    Raises:
-        RuntimeError: If ``name`` is not a recognised model name or if
-            ``decoder_mode`` is not a valid decoder mode.
-    """
-    if name not in MODEL_FILENAMES:
-        raise RuntimeError(f"Model '{name}' is not supported by WhisperTRT.")
-    mode = _canonical_decoder_mode(
-        decoder_mode or WhisperTRTBuilder.effective_decoder_mode()
-    )
-    if mode not in _ENGINE_SCHEMA:
-        raise RuntimeError(
-            f"Unknown decoder_mode '{mode}'. Valid options: {list(_ENGINE_SCHEMA.keys())}"
-        )
-    schema = _ENGINE_SCHEMA[mode]
-    workspace_mb = (
-        max_workspace_mb
-        if max_workspace_mb is not None
-        else (WhisperTRTBuilder.max_workspace_size >> 20)
-    )
-    base = MODEL_FILENAMES[name]
-    stem, ext = os.path.splitext(base)
-    return (
-        f"{stem}_{quant_mode}_{schema}_ws{workspace_mb}"
-        f"_{get_device_arch_tag()}_{get_trt_version_tag()}{ext}"
-    )
-
-
-def find_cached_workspaces_mb(
-    directory: str | os.PathLike[str],
-    name: str,
-    quant_mode: str,
-    decoder_mode: str | None = None,
-) -> list[int]:
-    """Return the workspaces of every engine cached for this configuration.
-
-    Largest first, the order to try them in (see find_cached_workspace_mb).
-    Empty when there is no matching engine or the directory cannot be read.
-    """
-    template = get_model_filename(name, quant_mode, decoder_mode, max_workspace_mb=0)
-    prefix, suffix = template.split("_ws0_", 1)
-    pattern = re.compile(re.escape(prefix) + r"_ws(\d+)_" + re.escape(suffix) + r"\Z")
-    try:
-        names = os.listdir(directory)
-    except OSError:
-        return []
-    found = []
-    for n in names:
-        m = pattern.match(n)
-        # Only regular files whose name is exactly what get_model_filename
-        # would produce for that budget: "ws04096" parses as 4096 but the
-        # caller would then look for "ws4096", and a directory with an
-        # engine's name would win the max and then fail to load.
-        if (
-            m
-            and str(int(m.group(1))) == m.group(1)
-            and os.path.isfile(os.path.join(directory, n))
-        ):
-            found.append(int(m.group(1)))
-    return sorted(found, reverse=True)
-
-
-def find_cached_workspace_mb(
-    directory: str | os.PathLike[str],
-    name: str,
-    quant_mode: str,
-    decoder_mode: str | None = None,
-) -> int | None:
-    """Return the workspace of an engine already cached for this configuration.
-
-    The automatic workspace is clamped by the VRAM free at startup, which on a
-    shared GPU changes from one start to the next. Because the workspace is
-    part of the engine filename, a start with less free VRAM looked for a
-    different file, missed the cache and rebuilt an engine that was already on
-    disk under another ``ws`` value. The workspace only matters while building:
-    an engine built with any budget is valid for this model, compute type,
-    decoder mode, GPU and TensorRT version, so reuse it. When several exist
-    the largest budget wins, since it had the widest tactic search.
-
-    Returns:
-        int | None: The cached engine's workspace in MiB, or None when there is
-            no matching engine (or the directory cannot be read).
-    """
-    found = find_cached_workspaces_mb(directory, name, quant_mode, decoder_mode)
-    return found[0] if found else None
-
-
-def _file_identity(path: str) -> tuple[int, int, int, int] | None:
-    """Return (device, inode, size, mtime_ns) for ``path``, or None if absent."""
-    try:
-        st = os.stat(path)
-    except FileNotFoundError:
-        return None
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-
-
-def _discard_unusable(
-    path: str, seen: tuple[int, int, int, int] | None, err: Exception
-) -> bool:
-    """Delete the unusable checkpoint at ``path`` if it is still the one read.
-
-    Engine checkpoints are multi-GB, so the dead copy is dropped rather than
-    renamed aside. Only when it is still the file this start read: another
-    process sharing the cache dir may already have published a replacement
-    (os.replace gives it a new inode), and deleting that would force a second
-    multi-GB build. missing_ok: that process may also have unlinked it.
-
-    Returns:
-        bool: False when another process replaced the file, which is then worth
-            loading; True when the dead copy was removed (or already gone).
-    """
-    if _file_identity(path) != seen:
-        logger.warning(
-            "Unusable TRT checkpoint at %s was replaced by another process: %s",
-            path,
-            err,
-        )
-        return False
-    logger.warning("Discarding unusable TRT checkpoint at %s: %s", path, err)
-    Path(path).unlink(missing_ok=True)
-    return True
-
-
-def load_trt_model(
-    name: str,
-    path: str | None = None,
-    build: bool = True,
-    verbose: bool = False,
-    language: str = "auto",
-    repair: bool | None = None,
-    fallbacks: Sequence[str] = (),
-) -> WhisperTRT:
-    """Load (or build and then load) a TensorRT Whisper model by name.
-
-    Args:
-        repair: Whether an unusable checkpoint at ``path`` (another GPU or
-            TensorRT version, truncated, or not a WhisperTRT checkpoint) may be
-            deleted and rebuilt. Defaults to True for the managed cache path
-            (``path=None``) and False for a caller-supplied path, which may be
-            a file this library does not own: pass True to opt in.
-        fallbacks: Other checkpoints of the same model (built with another
-            workspace budget) to try, in order, when the one at ``path`` is
-            unusable and ``repair`` is on, before paying for a rebuild. Each
-            one that is unusable too is discarded the same way.
-    """
-    logger.debug(
-        "Loading TRT model '%s' with compute_type=%s (quant_mode=%s, fp16_mode=%s)",
-        name,
-        WhisperTRTBuilder.get_compute_type(),
-        WhisperTRTBuilder.quant_mode,
-        WhisperTRTBuilder.fp16_mode,
-    )
-
-    if name not in MODEL_BUILDERS:
-        raise RuntimeError(f"Model '{name}' is not supported by WhisperTRT.")
-    # determine on-disk path — include quant_mode and workspace in filename to avoid
-    # silent reuse of an engine built under different settings.
-
-    if repair is None:
-        repair = path is None
-    if path is None:
-        filename = get_model_filename(
-            name,
-            WhisperTRTBuilder.get_compute_type(),
-            max_workspace_mb=WhisperTRTBuilder.max_workspace_size >> 20,
-        )
-        path = os.path.join(get_cache_dir(), filename)
-        make_cache_dir()
-
-    builder = MODEL_BUILDERS[name]
-    if not os.path.exists(path):
-        if not build:
-            raise RuntimeError(f"No model found at {path}; pass build=True.")
-        builder.build(path, verbose=verbose)
-        # A build in this process leaves GB-scale residue behind: the ONNX
-        # graphs and TRT builder arenas on the host, and torch's cached device
-        # blocks from tracing the FP16 model. None of it is live, but without an
-        # explicit reclaim the engine we are about to load comes up on top of
-        # it, and the process holds a build-shaped footprint for its whole
-        # lifetime rather than an inference-shaped one.
-        _reclaim_memory()
-
-    seen = _file_identity(path)
-    try:
-        trt_model = builder.load(path)
-    except IncompatibleEngineError as err:
-        # The cached plan cannot run here (built for another GPU arch, or a
-        # different TRT version, or truncated). Filenames are arch-keyed, so
-        # this should be rare, but discard the unusable file and rebuild once
-        # rather than dying on a cache we know is dead.
-        if not (build and repair):
-            raise
-        trt_model = None
-        if _discard_unusable(path, seen, err):
-            # A checkpoint from another workspace budget is just as valid for
-            # this GPU and TensorRT version, and loading it costs seconds where
-            # a rebuild costs minutes and GBs of transient memory.
-            for alt in fallbacks:
-                alt_seen = _file_identity(alt)
-                if alt_seen is None:
-                    continue
-                try:
-                    trt_model = builder.load(alt)
-                except IncompatibleEngineError as alt_err:
-                    _discard_unusable(alt, alt_seen, alt_err)
-                    continue
-                except FileNotFoundError:
-                    # Another process sharing the cache dir discarded it.
-                    continue
-                logger.info("Loaded cached TRT checkpoint %s instead.", alt)
-                break
-        if trt_model is None:
-            if not os.path.exists(path):
-                logger.warning("Rebuilding TRT checkpoint at %s.", path)
-                builder.build(path, verbose=verbose)
-                _reclaim_memory()
-            trt_model = builder.load(path)
-
-    # Transcribe one window of silence before handing the model back. This is
-    # the only check that exercises all three engines end to end -- encoder,
-    # prefill and decode step -- so it is the only thing that can prove the
-    # model actually works rather than merely having loaded.
-    #
-    # Its failure is therefore fatal, not a debug note. It used to be swallowed
-    # at debug level as "Warm-up skipped", which meant a model that could not
-    # transcribe anything still returned from load_trt_model, still logged
-    # "loaded successfully", and still reported itself healthy to Wyoming and to
-    # any orchestrator in front of it. A GPU-OOM startup hid behind that line
-    # for five days of silently failed transcriptions. Under a supervisor
-    # (systemd, Kubernetes) exiting here instead is also what makes the failure
-    # self-healing: the restart lands once the GPU has room.
-    silence = np.zeros((whisper.audio.N_SAMPLES,), dtype=np.float32)
-    try:
-        _ = trt_model.transcribe(silence, language=language, stream=False)
-    except Exception as err:
-        # Deliberately broad. The point is to fail on ANY startup fault, and a
-        # half-initialised TRT module raises AttributeError/TypeError on
-        # NoneType rather than anything in the RuntimeError family.
-        raise RuntimeError(
-            f"Whisper TRT model '{name}' loaded but failed its start-up "
-            f"transcription, so it cannot serve requests: {err}"
-        ) from err
-
-    return trt_model

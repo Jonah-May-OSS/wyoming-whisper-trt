@@ -20,27 +20,29 @@ from whisper_trt import (
     get_device_arch_tag,
     get_trt_version_tag,
 )
-from whisper_trt.model import get_model_filename, load_trt_model
+from whisper_trt.inference import load_trt_model
+from whisper_trt.settings import get_model_filename
 
 
 def _capability(major: int, minor: int):
     """Patch the CUDA capability query to report ``major.minor``."""
     return patch(
-        "whisper_trt.model.torch.cuda.get_device_capability",
+        "whisper_trt.device._compute_capability",
         return_value=(major, minor),
     )
 
 
-def _cuda_available(available: bool):
+def _no_device():
+    """Patch the CUDA capability query to fail as it does without a GPU."""
     return patch(
-        "whisper_trt.model.torch.cuda.is_available",
-        return_value=available,
+        "whisper_trt.device._compute_capability",
+        side_effect=RuntimeError("no CUDA device"),
     )
 
 
 def _trt_version(version: str):
     """Patch the reported TensorRT version string."""
-    return patch("whisper_trt.model.tensorrt.__version__", version)
+    return patch("whisper_trt.device._trt_version", return_value=version)
 
 
 def _tag_for(version: str) -> str:
@@ -72,24 +74,14 @@ class TestTrtVersionTag:
 
 
 class TestDeviceArchTag:
-    """``get_device_arch_tag`` reports the device torch itself selects."""
+    """``get_device_arch_tag`` reports the device the CUDA runtime selects."""
 
     def test_reports_compute_capability(self) -> None:
-        with _cuda_available(True), _capability(8, 6):
+        with _capability(8, 6):
             assert get_device_arch_tag() == "sm86"
 
-    def test_falls_back_when_cuda_is_unavailable(self) -> None:
-        with _cuda_available(False):
-            assert get_device_arch_tag() == "smunknown"
-
-    def test_falls_back_when_the_driver_query_fails(self) -> None:
-        with (
-            _cuda_available(True),
-            patch(
-                "whisper_trt.model.torch.cuda.get_device_capability",
-                side_effect=RuntimeError("no CUDA driver"),
-            ),
-        ):
+    def test_falls_back_when_there_is_no_device(self) -> None:
+        with _no_device():
             assert get_device_arch_tag() == "smunknown"
 
 
@@ -97,7 +89,7 @@ class TestArchKeyedFilename:
     """The cache filename separates plans built on different architectures."""
 
     def test_filename_carries_the_arch_and_trt_tags(self) -> None:
-        with _cuda_available(True), _capability(8, 6), _trt_version("11.2.1.2"):
+        with _capability(8, 6), _trt_version("11.2.1.2"):
             assert (
                 get_model_filename(
                     "base.en", "float16", decoder_mode="kv", max_workspace_mb=1024
@@ -109,7 +101,7 @@ class TestArchKeyedFilename:
         """A plan must never be handed to a TensorRT build that cannot load it."""
         args = ("base.en", "float16")
         kwargs = {"decoder_mode": "kv", "max_workspace_mb": 1024}
-        with _cuda_available(True), _capability(8, 6):
+        with _capability(8, 6):
             with _trt_version("11.0.0.114"):
                 on_11_0 = get_model_filename(*args, **kwargs)
             with _trt_version("11.2.1.2"):
@@ -122,9 +114,9 @@ class TestArchKeyedFilename:
         """The regression: an sm_86 plan must not be picked up on an sm_89 GPU."""
         args = ("base.en", "float16")
         kwargs = {"decoder_mode": "kv", "max_workspace_mb": 1024}
-        with _cuda_available(True), _capability(8, 6):
+        with _capability(8, 6):
             on_sm86 = get_model_filename(*args, **kwargs)
-        with _cuda_available(True), _capability(8, 9):
+        with _capability(8, 9):
             on_sm89 = get_model_filename(*args, **kwargs)
         assert on_sm86 != on_sm89
 
@@ -176,9 +168,7 @@ def _load(
     fallbacks: tuple[Path, ...] = (),
 ):
     """Invoke load_trt_model with the builder stubbed and warm-up disabled."""
-    with patch.dict(
-        "whisper_trt.model.MODEL_BUILDERS", {"base.en": builder}, clear=False
-    ):
+    with patch("whisper_trt.inference._checkpoint_ops", return_value=builder):
         return load_trt_model(
             "base.en",
             path=str(path),
@@ -267,14 +257,14 @@ class TestIncompatibleEngineRecovery:
 
 
 def _cached_name(ws: int, version: str = "11.5.0.63", mode: str = "float16") -> str:
-    with _cuda_available(True), _capability(8, 9), _trt_version(version):
+    with _capability(8, 9), _trt_version(version):
         return get_model_filename("base.en", mode, "kv_graph", max_workspace_mb=ws)
 
 
 def _find(directory: Path, version: str = "11.5.0.63", mode: str = "float16"):
     from whisper_trt import find_cached_workspace_mb
 
-    with _cuda_available(True), _capability(8, 9), _trt_version(version):
+    with _capability(8, 9), _trt_version(version):
         return find_cached_workspace_mb(directory, "base.en", mode, "kv_graph")
 
 
@@ -307,7 +297,7 @@ def test_cached_workspaces_lists_every_budget_largest_first(tmp_path: Path) -> N
 
     for ws in (256, 1024, 512):
         (tmp_path / _cached_name(ws)).touch()
-    with _cuda_available(True), _capability(8, 9), _trt_version("11.5.0.63"):
+    with _capability(8, 9), _trt_version("11.5.0.63"):
         found = find_cached_workspaces_mb(tmp_path, "base.en", "float16", "kv_graph")
     assert found == [1024, 512, 256]
 

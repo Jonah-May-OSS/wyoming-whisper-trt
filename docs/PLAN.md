@@ -14,12 +14,12 @@ freed is room for a larger model, which matters most on unified-memory Jetson.
 
 **Out of scope:**
 - Rewriting the server in Go/Rust *before* the torch-free runtime lands (measured
-  earlier: the Python server is not the bottleneck today). Phase 6 measures it
+  earlier: the Python server is not the bottleneck today). Phase 3 measures it
   again on the slimmed stack; a port is only planned if those numbers justify it.
 - Changing model quality, decoding strategy (greedy stays greedy) or the Wyoming
   protocol surface.
 - Jetson/iGPU getting the *lean* runtime (JetPack ships its own TensorRT; see
-  Phase 5, which only makes it torch-free if JetPack allows it).
+  Phase 6, which only makes it torch-free if JetPack allows it).
 - Deleting the stale engine files on the lab PVC (separate, needs explicit OK).
 
 **Status:** Phase 1 of 6 — in progress (approved 2026-12-14)
@@ -250,11 +250,33 @@ whole-process RSS and VRAM recorded vs Phase 1.
   > modules by path until T4 makes the package import torch-free. Not wired into
   > `model.py` yet: T4 does that, and drops the builder's `load_model` call that exists
   > only to size the tokenizer.
-- [ ] **T3 — cuda-python engine runner + graph capture** (`whisper_trt/runtime.py`):
+- [x] **T3 — cuda-python engine runner + graph capture** (`whisper_trt/runtime.py`):
   buffers, shared scratch, stream capture of the step. Check: same token ids as
   Phase 1 for each fixture.
-- [ ] **T4 — Torch-free `WhisperTRT.load/transcribe`**; startup info, arch tag and
+  > `runtime.py` drives the engines through `cuda.bindings.runtime` (pinned
+  > `cuda-bindings~=13.5.0`): one USER_MANAGED scratch shared by every context, device
+  > and pinned buffers, events, and a CUDA graph holding just the step enqueue and the
+  > next-token copy (the position copy and the K/V scatter, one `cudaMemcpy2DAsync`,
+  > stay outside it); at most 2 steps in flight. GPU check on glados-02 (base.en, 4
+  > fixtures): greedy token ids identical to the torch runtime in all 16 runs (prefill
+  > + graph, steps + graph, steps eager, numpy mel), numpy mel within 3.1e-5. Per
+  > utterance, prefill + graph takes 11.1–17.1 ms vs 15.0–20.9 ms stepping the
+  > prompt. Gotcha: an execution context belongs to its engine, not to a decoder or
+  > encoder, so each one rebinds its tensors per call; capturing a graph after another
+  > decoder rebound the context gave all-zero tokens. Not wired in yet (T4), and
+  > owners have no `close()` yet (T4, CodeRabbit on #1177).
+- [x] **T4 — Torch-free `WhisperTRT.load/transcribe`**; startup info, arch tag and
   workspace pick via cuda-python/NVML. Check: the milestone command.
+  > Done: the serving path (`inference.WhisperTRT`, `device`, `settings`, `runtime`)
+  > imports no torch, torch2trt or whisper (`LOADED []`). Pod (RTX 3050, base.en):
+  > steady RSS 1437.1 → 547.1 MiB (−62%), HWM 665.0 MiB, load 0.97 → 0.55 s, total
+  > p50 160.0 → 159.0 ms (−0.6%), PARITY OK, pytest 367 passed. CPU mel computes only
+  > frames that touch audio (3 s clip 10.3 → 0.59 ms). New GPU mel (`gpu_mel.py`,
+  > NVRTC kernel writing the encoder input in place): 30 s window 0.75 ms vs 9.3 ms
+  > CPU, within 1e-3 (f16) of the CPU mel, +3.5 MB device memory, cubin cached next
+  > to the engine (cold compile ~96 ms, cached init ~3 ms), CPU fallback on any
+  > failure. The torch runtime class in `model.py` stays for the builder and its
+  > tests (see Deferred).
 - [ ] **T5 — Measure** whole-process RSS, VRAM, startup time vs Phase 1 on the pod.
   Also measure one engine build (base.en, fp16): wall time, peak RSS and peak VRAM,
   split between torch2trt's share (load, trace, ONNX export) and TensorRT's builder.
@@ -265,7 +287,41 @@ whole-process RSS and VRAM recorded vs Phase 1.
 
 ---
 
-## Phase 3: Lean runtime + version-compatible engines
+## Phase 3: Rust/Go vs Python benchmark on the slimmed stack
+
+**Milestone:** a written comparison (in `docs/benchmarks/`) of the torch-free Python
+runtime against a minimal Rust and/or Go prototype driving the *same* engines on
+the lab pod, giving raw numbers and % for: end-to-end transcribe p50/p99, host
+time per decode step, CPU %, RSS, startup to ready, and install size (runtime
+dependencies only; the slim images come in Phase 5). Check: the prototype passes
+`script/parity` against the Python runtime (identical text) and the benchmark
+script reproduces the table.
+
+**Decide:**
+- **Rust or Go (or both).** TensorRT has only a C++ API, so either needs a thin C
+  shim (Rust via `cxx`/bindgen, Go via cgo). Recommend: measure the Python host
+  overhead first (T1); prototype in Rust only if that overhead is a material share
+  of latency, since the cgo per-call cost (~tens of ns to 100+ ns) eats into the very
+  savings being measured.
+- **What to prototype.** Recommend the hot path only (mel → encoder → decode loop
+  → detokenize, plus a bare Wyoming TCP handler), not the full server.
+
+### Tasks
+
+- [ ] **T1 — Profile the Python host path** on the Phase 2 torch-free runtime: per-step
+  Python/ctypes overhead vs GPU time (py-spy + CUDA events), mel and tokenizer
+  cost, Wyoming handler overhead, idle RSS/CPU. Gives the upper bound any port
+  could save.
+- [ ] **T2 — Prototype** (language per the decision) against the shipped engines
+  and `manifest.json`.
+- [ ] **T3 — Benchmark** both under the same clips/runs, ABAB order, and write the
+  comparison with a go/no-go recommendation.
+
+### Close recap
+
+---
+
+## Phase 4: Lean runtime + version-compatible engines
 
 **Milestone:** The runtime imports `tensorrt_lean` (falling back to `tensorrt` when
 only the full wheel exists) and runs engines built with `VERSION_COMPATIBLE` +
@@ -291,7 +347,7 @@ only the full wheel exists) and runs engines built with `VERSION_COMPATIBLE` +
 
 ---
 
-## Phase 4: Two images
+## Phase 5: Two images
 
 **Milestone:** CI publishes `wyoming-whisper-trt` (runtime) and
 `wyoming-whisper-trt-builder`; the lab k3s deployment runs the builder as an
@@ -331,47 +387,14 @@ pod RSS/VRAM recorded vs today.
 
 ---
 
-## Phase 5: Jetson / iGPU
+## Phase 6: Jetson / iGPU
 
 **Milestone:** `Dockerfile.igpu` runs the torch-free runtime on JetPack's TensorRT
 (full runtime; lean only if JetPack ships it), with the builder as a separate
 image or stage. Check: parity on the Jetson + RSS before/after.
 
-**Decide:** whether to start this before Phase 4 closes (it shares T1–T2 of Phase 4).
+**Decide:** whether to start this before Phase 5 closes (it shares T1–T2 of Phase 5).
 Recommend after, so the x86 path is proven first.
-
-### Close recap
-
----
-
-## Phase 6: Rust/Go vs Python benchmark on the slimmed stack
-
-**Milestone:** a written comparison (in `docs/benchmarks/`) of the torch-free Python
-runtime against a minimal Rust and/or Go prototype driving the *same* engines on
-the lab pod, giving raw numbers and % for: end-to-end transcribe p50/p99, host
-time per decode step, CPU %, RSS, startup to ready, and image size. Check: the
-prototype passes `script/parity` against the Python runtime (identical text) and
-the benchmark script reproduces the table.
-
-**Decide:**
-- **Rust or Go (or both).** TensorRT has only a C++ API, so either needs a thin C
-  shim (Rust via `cxx`/bindgen, Go via cgo). Recommend: measure the Python host
-  overhead first (T1); prototype in Rust only if that overhead is a material share
-  of latency, since the cgo per-call cost (~tens of ns to 100+ ns) eats into the very
-  savings being measured.
-- **What to prototype.** Recommend the hot path only (mel → encoder → decode loop
-  → detokenize, plus a bare Wyoming TCP handler), not the full server.
-
-### Tasks
-
-- [ ] **T1 — Profile the Python host path** on the Phase 3 runtime: per-step
-  Python/ctypes overhead vs GPU time (py-spy + CUDA events), mel and tokenizer
-  cost, Wyoming handler overhead, idle RSS/CPU. Gives the upper bound any port
-  could save.
-- [ ] **T2 — Prototype** (language per the decision) against the shipped engines
-  and `manifest.json`.
-- [ ] **T3 — Benchmark** both under the same clips/runs, ABAB order, and write the
-  comparison with a go/no-go recommendation.
 
 ### Close recap
 
@@ -380,3 +403,6 @@ the benchmark script reproduces the table.
 ## Deferred
 
 - Delete the stale engine checkpoints on the lab PVC — needs explicit approval.
+- Delete the torch runtime class in `model.py` once its tests are ported to
+  `inference.WhisperTRT` (test_decode_tokens, test_no_speech_position,
+  test_pipelined_decode, test_wyoming_whisper_trt:171, test_decode_stream_sync).

@@ -197,7 +197,7 @@ class Event:
     """A CUDA event without timing, for host waits on stream progress."""
 
     def __init__(self) -> None:
-        self._event = check(
+        self._event: Any = check(
             cudart.cudaEventCreateWithFlags(cudart.cudaEventDisableTiming)
         )
 
@@ -210,8 +210,10 @@ class Event:
         check(cudart.cudaEventSynchronize(self._event))
 
     def destroy(self) -> None:
-        """Destroy the event."""
-        check(cudart.cudaEventDestroy(self._event))
+        """Destroy the event; safe to call twice."""
+        if self._event is not None:
+            check(cudart.cudaEventDestroy(self._event))
+            self._event = None
 
 
 def copy_d2d(dst: int, src: int, nbytes: int, stream: Stream) -> None:
@@ -257,7 +259,7 @@ class Graph:
             raise
         graph = check(cudart.cudaStreamEndCapture(stream.handle))
         try:
-            self._exec = check(cudart.cudaGraphInstantiate(graph, 0))
+            self._exec: Any = check(cudart.cudaGraphInstantiate(graph, 0))
         finally:
             check(cudart.cudaGraphDestroy(graph))
 
@@ -266,8 +268,10 @@ class Graph:
         check(cudart.cudaGraphLaunch(self._exec, stream.handle))
 
     def destroy(self) -> None:
-        """Release the instantiated graph."""
-        check(cudart.cudaGraphExecDestroy(self._exec))
+        """Release the instantiated graph; safe to call twice."""
+        if self._exec is not None:
+            check(cudart.cudaGraphExecDestroy(self._exec))
+            self._exec = None
 
 
 # -- engines ------------------------------------------------------------------
@@ -401,6 +405,20 @@ class EngineSet:
         """The named engine, or None when it was not loaded."""
         return self.engines.get(name)
 
+    def close(self) -> None:
+        """Release the contexts, engines and scratch; safe to call twice.
+
+        Contexts go before their engines and engines before the runtime,
+        the order TensorRT requires. Nothing may run on them afterwards.
+        """
+        for engine in self.engines.values():
+            engine.context = None
+        for engine in self.engines.values():
+            engine.engine = None
+        self.engines.clear()
+        self.scratch.free()
+        self._runtime = None
+
 
 # -- encoder ------------------------------------------------------------------
 class AudioEncoder:
@@ -423,8 +441,13 @@ class AudioEncoder:
         self.engine.bind(self._pos_name, pos)
         self.engine.bind(self._out_name, out)
 
-    def _setup(self, mel: np.ndarray, n_audio_ctx: int) -> None:
-        """Size the buffers for ``mel``; publishes them only once all succeed.
+    @property
+    def mel_dtype(self) -> np.dtype:
+        """The dtype the engine takes its log-mel input in."""
+        return np.dtype(self.engine.dtype(self._mel_name))
+
+    def _setup(self, shape: tuple[int, ...], n_audio_ctx: int) -> None:
+        """Size the buffers for a ``shape`` mel; publishes them only once all succeed.
 
         The old buffers are dropped first, so a failure leaves no buffers and
         the next call, whatever its shape, runs the setup again.
@@ -435,7 +458,7 @@ class AudioEncoder:
         self._mel = self._pos = self.output = None
         made: list[DeviceBuffer] = []
         try:
-            mel_buf = DeviceBuffer(mel.shape, mel.dtype)
+            mel_buf = DeviceBuffer(shape, self.mel_dtype)
             made.append(mel_buf)
             table = self._table[-n_audio_ctx:]
             pos = DeviceBuffer(table.shape, self.engine.dtype(self._pos_name))
@@ -462,21 +485,42 @@ class AudioEncoder:
         first. Buffers are sized on the first call and re-made only when the
         window size changes.
         """
-        mel = np.ascontiguousarray(mel, dtype=self.engine.dtype(self._mel_name))
+        mel = np.ascontiguousarray(mel, dtype=self.mel_dtype)
         if mel.ndim == 2:
             mel = mel[None]
-        n_audio_ctx = mel.shape[2] // 2
-        if self._mel is None or self._mel.shape != mel.shape:
-            self._setup(mel, n_audio_ctx)
+        self.input_buffer(mel.shape).upload(mel, self.stream)
+        return self.run()
+
+    def input_buffer(self, shape: tuple[int, ...]) -> DeviceBuffer:
+        """The device buffer :meth:`run` reads the [1, n_mels, n_frames] mel from.
+
+        Sized (or re-sized) for ``shape`` here, so a caller can write the mel
+        straight into it on the GPU instead of uploading it via :meth:`encode`.
+        """
+        shape = tuple(shape)
+        if self._mel is None or self._mel.shape != shape:
+            self._setup(shape, shape[2] // 2)
         assert self._mel is not None
-        assert self._pos is not None
-        assert self.output is not None
+        return self._mel
+
+    def run(self) -> DeviceBuffer:
+        """Encode whatever :meth:`input_buffer` holds; see :meth:`encode`."""
+        if self._mel is None or self._pos is None or self.output is None:
+            raise RuntimeError("run() before input_buffer()")
         # The context belongs to the engine set, so rebind on every call in
         # case another encoder on the same engine bound its own buffers.
         self._bind(self._mel, self._pos, self.output)
-        self._mel.upload(mel, self.stream)
         self.engine.execute(self.stream)
         return self.output
+
+    def close(self) -> None:
+        """Free the device buffers after the stream drains; safe to call twice."""
+        if self.stream.handle:
+            self.stream.synchronize()
+        for buf in (self._mel, self._pos, self.output):
+            if buf is not None:
+                buf.free()
+        self._mel = self._pos = self.output = None
 
 
 # -- decoder ------------------------------------------------------------------
@@ -522,7 +566,12 @@ class GraphDecoder:
         self._host_pos = 0
         self._pending: deque[int] = deque()
         self._readback_next = 0
-        self._allocate()
+        self._readback: list[tuple[PinnedArray, Event]] = []
+        try:
+            self._allocate()
+        except BaseException:
+            self.close()  # frees whatever _allocate got to before it failed
+            raise
 
     def _allocate(self) -> None:
         step = self.step_engine
@@ -553,7 +602,16 @@ class GraphDecoder:
         self._bind_step()
 
         token_dtype = self._token.dtype
-        self._readback = [(PinnedArray((1,), token_dtype), Event()) for _ in range(2)]
+        # One pair at a time into self._readback, so close() reaches every
+        # pair made before a failure.
+        for _ in range(2):
+            host = PinnedArray((1,), token_dtype)
+            try:
+                event = Event()
+            except BaseException:
+                host.free()
+                raise
+            self._readback.append((host, event))
         self._sot = PinnedArray((1, 1, self.n_vocab), self._logits.dtype)
 
         if self.prefill_engine is not None:
@@ -808,6 +866,44 @@ class GraphDecoder:
             raise RuntimeError("step() called with steps still in flight.")
         self.issue()
         return self.collect()
+
+    def close(self) -> None:
+        """Free the graph, events and buffers after the stream drains.
+
+        Safe to call twice; the decoder must not be used afterwards. The
+        stream and the engine set belong to the caller.
+        """
+        if self.stream.handle:
+            self.stream.synchronize()
+        self._pending.clear()
+        if self._graph is not None:
+            self._graph.destroy()
+            self._graph = None
+        self._capture_failed = True
+        for host, event in self._readback:
+            event.destroy()
+            host.free()
+        self._readback = []
+        for name in (
+            "_sot",
+            "_cache",
+            "_cross",
+            "_new_kv",
+            "_pos",
+            "_token",
+            "_next_token",
+            "_logits",
+            "_positions",
+            "_prompt",
+            "_prefill_tokens",
+            "_prefill_kv",
+            "_prefill_next",
+            "_prefill_logits",
+            "_prefill_sot",
+        ):
+            buf = getattr(self, name, None)
+            if buf is not None:
+                buf.free()
 
     def summary(self) -> str:
         """Return a short human-readable component summary."""

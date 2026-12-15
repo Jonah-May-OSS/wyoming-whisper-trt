@@ -14,16 +14,17 @@ import torch
 from torch import nn
 
 from whisper_trt._decoder import DecoderEngines, PrefillResult, TextDecoderTRTKVGraph
-from whisper_trt.model import WhisperTRTBuilder, get_model_filename
+from whisper_trt.model import WhisperTRTBuilder
+from whisper_trt.settings import BuildSettings, get_model_filename
 
 
 @pytest.fixture(autouse=True)
 def _restore_builder_settings():
     """The builder's mode is class state, so put it back after each test."""
-    mode, graphs = WhisperTRTBuilder.decoder_mode, WhisperTRTBuilder.cuda_graphs
+    mode, graphs = BuildSettings.decoder_mode, BuildSettings.cuda_graphs
     yield
-    WhisperTRTBuilder.decoder_mode = mode
-    WhisperTRTBuilder.cuda_graphs = graphs
+    BuildSettings.decoder_mode = mode
+    BuildSettings.cuda_graphs = graphs
 
 
 class TestEffectiveDecoderMode:
@@ -44,9 +45,9 @@ class TestEffectiveDecoderMode:
     def test_resolves(
         self, decoder_mode: str, cuda_graphs: bool, expected: str
     ) -> None:
-        WhisperTRTBuilder.decoder_mode = decoder_mode
-        WhisperTRTBuilder.cuda_graphs = cuda_graphs
-        assert WhisperTRTBuilder.effective_decoder_mode() == expected
+        BuildSettings.decoder_mode = decoder_mode
+        BuildSettings.cuda_graphs = cuda_graphs
+        assert BuildSettings.effective_decoder_mode() == expected
 
 
 def test_every_mode_shares_the_graph_checkpoint() -> None:
@@ -422,9 +423,9 @@ class TestPrefillEngineLoading:
 
     @pytest.fixture(autouse=True)
     def _restore_flag(self):
-        flag = WhisperTRTBuilder.load_prefill_engine
+        flag = BuildSettings.load_prefill_engine
         yield
-        WhisperTRTBuilder.load_prefill_engine = flag
+        BuildSettings.load_prefill_engine = flag
 
     def _load(self, monkeypatch: pytest.MonkeyPatch, mode: str) -> tuple[Any, list]:
         import whisper_trt.model as model_mod
@@ -443,16 +444,16 @@ class TestPrefillEngineLoading:
         return decoder, loaded
 
     def test_flag_defaults_to_loading_it(self) -> None:
-        assert WhisperTRTBuilder.__dict__["load_prefill_engine"] is True
+        assert BuildSettings.__dict__["load_prefill_engine"] is True
 
     def test_graph_mode_skips_it_when_told(self, monkeypatch) -> None:
-        WhisperTRTBuilder.load_prefill_engine = False
+        BuildSettings.load_prefill_engine = False
         decoder, loaded = self._load(monkeypatch, "kv_graph")
         assert "prefill" not in loaded
         assert decoder.engines.prefill is None
 
     def test_graph_mode_loads_it_when_enabled(self, monkeypatch) -> None:
-        WhisperTRTBuilder.load_prefill_engine = True
+        BuildSettings.load_prefill_engine = True
         decoder, loaded = self._load(monkeypatch, "kv_graph")
         assert "prefill" in loaded
         assert decoder.engines.prefill is not None
@@ -464,7 +465,7 @@ class TestPrefillEngineLoading:
 
     @pytest.mark.parametrize("graphs", [True, False])
     def test_cuda_graphs_reaches_the_decoder(self, monkeypatch, graphs) -> None:
-        WhisperTRTBuilder.cuda_graphs = graphs
+        BuildSettings.cuda_graphs = graphs
         decoder, loaded = self._load(monkeypatch, "kv_graph")
         assert decoder.use_graph is graphs
         assert "decoder_step_graph" in loaded
