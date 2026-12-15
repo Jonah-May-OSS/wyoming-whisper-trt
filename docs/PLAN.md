@@ -396,8 +396,13 @@ only the full wheel exists) and runs engines built with `VERSION_COMPATIBLE` +
   VERSION_COMPATIBLE. Pod, lean 11.5.0.63 beside full: full-vs-lean parity on the VC
   engine identical text, p50 158.8 = 158.8 ms, RSS 548 → 253 MiB (full TRT never
   loaded), load 0.59 → 0.50 s. Old non-VC engine gets the clear error.
-- [ ] **T3 — Requirements split**: `requirements-runtime.txt` (wyoming, numpy,
+- [x] **T3 — Requirements split**: `requirements-runtime.txt` (wyoming, numpy,
   tiktoken, cuda-python, tensorrt-lean) vs `requirements-build.txt` (today's list).
+  Done (#1185): `requirements-runtime.txt` added; `requirements.txt` stays the build
+  list (no rename, so setup, run.sh, Dockerfiles and CI are untouched) and now pins
+  numpy and tiktoken. A test keeps shared pins and the TensorRT release in step. On
+  the pod a runtime-only venv is 362 MB vs 11 GB, imports no torch/onnx/whisper, and
+  transcribes the fixture through `tensorrt_lean`.
 - [ ] **T4 — Lean latency at scale**: re-check `tensorrt-lean` step latency at long
   context and on a larger model (only base.en was measured). Check: parity vs the full
   runtime within +3% p50.
