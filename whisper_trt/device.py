@@ -16,7 +16,7 @@ import gc
 import importlib
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -75,9 +75,35 @@ def get_device_arch_tag() -> str:
     return f"sm{major}{minor}"
 
 
+# The serving image ships the lean runtime; the build image ships full TensorRT.
+TRT_MODULES: tuple[str, ...] = ("tensorrt_lean", "tensorrt")
+
+
+def import_tensorrt(
+    names: Sequence[str] = TRT_MODULES,
+    importer: Callable[[str], Any] = importlib.import_module,
+) -> tuple[Any, str]:
+    """Import the first TensorRT module in ``names`` that is installed; return (module, name).
+
+    Only ModuleNotFoundError for that exact name moves on to the next one (any other
+    import error propagates). If none import, raise ImportError naming every module tried.
+    """
+    tried: list[str] = []
+    for name in names:
+        try:
+            module = importer(name)
+        except ModuleNotFoundError as exc:
+            if exc.name != name:
+                raise
+            tried.append(name)
+            continue
+        return module, name
+    raise ImportError("No TensorRT module found; tried: " + ", ".join(tried))
+
+
 def _trt_version() -> str:
     """Return the TensorRT version string (imported on first use)."""
-    return str(importlib.import_module("tensorrt").__version__)
+    return str(import_tensorrt()[0].__version__)
 
 
 def trt_version() -> str:
@@ -123,9 +149,9 @@ def cuda_runtime_version() -> str:
 def get_trt_version_tag() -> str:
     """Return a cache tag for the exact TensorRT version in use.
 
-    Engines are built without ``VERSION_COMPATIBLE``, so a plan is loadable only
-    by the TensorRT build that produced it — not merely the same major version.
-    The full version therefore goes in the filename, so any upgrade (including a
+    Older engines were built without ``VERSION_COMPATIBLE``, so a plan was
+    loadable only by the TensorRT build that produced it. The full version
+    therefore goes in the filename, so any upgrade (including a
     patch) quietly builds a new engine instead of failing to deserialize the old
     one. Non-alphanumerics become underscores to keep the filename plain.
     """

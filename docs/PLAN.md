@@ -388,8 +388,14 @@ only the full wheel exists) and runs engines built with `VERSION_COMPATIBLE` +
   both flags when the converter accepts them and `meta.builder_flags` records them.
   Parity vs a no-flag base.en engine on the pod: identical text on all 4 clips, p50
   158.8 → 158.4 ms, engine +17 KB. The full runtime still loads VC engines.
-- [ ] **T2 — Runtime module selection** and a clear error when a non-VC engine meets
+- [x] **T2 — Runtime module selection** and a clear error when a non-VC engine meets
   the lean runtime (`deserialize_cuda_engine` returns None today, silently).
+  Done: `device.import_tensorrt` tries `tensorrt_lean` then `tensorrt` (runtime and
+  the version tag share it); `EngineSet.load` raises `IncompatibleEngineError` (so the
+  rebuild path runs) when lean meets a checkpoint whose `meta.builder_flags` lacks
+  VERSION_COMPATIBLE. Pod, lean 11.5.0.63 beside full: full-vs-lean parity on the VC
+  engine identical text, p50 158.8 = 158.8 ms, RSS 548 → 253 MiB (full TRT never
+  loaded), load 0.59 → 0.50 s. Old non-VC engine gets the clear error.
 - [ ] **T3 — Requirements split**: `requirements-runtime.txt` (wyoming, numpy,
   tiktoken, cuda-python, tensorrt-lean) vs `requirements-build.txt` (today's list).
 - [ ] **T4 — Lean latency at scale**: re-check `tensorrt-lean` step latency at long
