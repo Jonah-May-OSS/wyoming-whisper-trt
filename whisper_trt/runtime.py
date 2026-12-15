@@ -34,13 +34,14 @@ import importlib
 import logging
 import math
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
 from .ckpt import Checkpoint
+from .device import import_tensorrt
 from .errors import EngineContextError, IncompatibleEngineError
 
 logger = logging.getLogger(__name__)
@@ -48,9 +49,34 @@ logger = logging.getLogger(__name__)
 # cuda-bindings ships its modules compiled, with no type stubs, so a static
 # import gives the type checker nothing to check against anyway.
 cudart: Any = importlib.import_module("cuda.bindings.runtime")
-# The TensorRT wheel's stubs vary by build and the CI type-check sees a stub
-# with none of these members, so it is typed Any the same way.
-trt: Any = importlib.import_module("tensorrt")
+
+_trt_module: tuple[Any, str] = import_tensorrt()
+# trt stays Any because TensorRT stubs vary across installs.
+trt: Any = _trt_module[0]
+TRT_MODULE: str = _trt_module[1]
+
+TRT_IS_LEAN: bool = TRT_MODULE == "tensorrt_lean"
+
+
+def lean_incompatibility(meta: Mapping[str, Any], lean: bool) -> str | None:
+    """Why the lean runtime can't load engines built with this checkpoint ``meta``, else None.
+
+    None when ``lean`` is False, or when meta["builder_flags"] is a list containing
+    "VERSION_COMPATIBLE". Otherwise a message: the checkpoint's engines were built
+    without VERSION_COMPATIBLE, which tensorrt_lean cannot deserialize; delete the
+    cached checkpoint so it is rebuilt, or install the full tensorrt runtime.
+    """
+    if not lean:
+        return None
+    flags = meta.get("builder_flags")
+    if isinstance(flags, list) and "VERSION_COMPATIBLE" in flags:
+        return None
+    return (
+        "Checkpoint engines were built without VERSION_COMPATIBLE, which "
+        "tensorrt_lean cannot deserialize; delete the cached checkpoint so it "
+        "is rebuilt, or install the full tensorrt runtime."
+    )
+
 
 _SUCCESS = cudart.cudaError_t.cudaSuccess
 _H2D = cudart.cudaMemcpyKind.cudaMemcpyHostToDevice
@@ -366,6 +392,9 @@ class EngineSet:
     @classmethod
     def load(cls, ck: Checkpoint, names: Iterable[str]) -> EngineSet:
         """Deserialize ``names`` out of ``ck``, one mmapped plan at a time."""
+        reason = lean_incompatibility(ck.meta, TRT_IS_LEAN)
+        if reason is not None:
+            raise IncompatibleEngineError(reason)
         trt_logger = trt.Logger(trt.Logger.WARNING)
         runtime = trt.Runtime(trt_logger)
         loaded: list[tuple[str, Any]] = []
