@@ -21,7 +21,7 @@ freed is room for a larger model, which matters most on unified-memory Jetson.
 - Jetson/iGPU getting the *lean* runtime (JetPack ships its own TensorRT; see
   Phase 6, which only makes it torch-free if JetPack allows it).
 
-**Status:** Phase 4 of 6 — in progress, plan approved 2026-12-15 (Phase 3 T1 done; T2–T3 run after Phase 5)
+**Status:** Phase 5 of 6 — in progress, plan approved 2026-12-15 (Phase 3 T1 done; T2–T3 run after Phase 5)
 
 ### Baseline and measured potential (lab k3s pod, 12 GB sm89 GPU, TRT 11.5.0.63, base.en kv_graph fp16, 2026-12-14)
 
@@ -441,6 +441,17 @@ only the full wheel exists) and runs engines built with `VERSION_COMPATIBLE` +
   TensorRT 11.5.0.63 and served the expected lamp transcript over Wyoming TCP.
 
 ### Close recap
+Closed 2026-12-15. The server now runs version-compatible engines with lean
+TensorRT. On glados-02, base.en FP16 matched Phase 2 on all four fixtures.
+RSS fell from 631 to 279 MiB and summed p50 rose from 68.0 to 70.1 ms.
+With blocking waits, the lamp clip used 3.16 ms of CPU per call instead of
+16.09 ms, at a cost of 0.53 ms in median latency. The 362 MB runtime environment
+served the expected transcript over Wyoming TCP without torch or full TensorRT.
+
+The builder loads Whisper once and saves TensorRT tactic timings beside the
+checkpoint. Median cold build time fell from 92.2 to 84.2 s and a cached rebuild
+took 34.1 s. Phase 5 will package the builder and server separately. A Rust
+builder remains deferred because TensorRT still drives peak memory use.
 
 ---
 
