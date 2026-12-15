@@ -250,9 +250,21 @@ whole-process RSS and VRAM recorded vs Phase 1.
   > modules by path until T4 makes the package import torch-free. Not wired into
   > `model.py` yet: T4 does that, and drops the builder's `load_model` call that exists
   > only to size the tokenizer.
-- [ ] **T3 — cuda-python engine runner + graph capture** (`whisper_trt/runtime.py`):
+- [x] **T3 — cuda-python engine runner + graph capture** (`whisper_trt/runtime.py`):
   buffers, shared scratch, stream capture of the step. Check: same token ids as
   Phase 1 for each fixture.
+  > `runtime.py` drives the engines through `cuda.bindings.runtime` (pinned
+  > `cuda-bindings~=13.5.0`): one USER_MANAGED scratch shared by every context, device
+  > and pinned buffers, events, and a CUDA graph holding just the step enqueue and the
+  > next-token copy (the position copy and the K/V scatter, one `cudaMemcpy2DAsync`,
+  > stay outside it); at most 2 steps in flight. GPU check on glados-02 (base.en, 4
+  > fixtures): greedy token ids identical to the torch runtime in all 16 runs (prefill
+  > + graph, steps + graph, steps eager, numpy mel), numpy mel within 3.1e-5. Per
+  > utterance, prefill + graph takes 11.1–17.1 ms vs 15.0–20.9 ms stepping the
+  > prompt. Gotcha: an execution context belongs to its engine, not to a decoder or
+  > encoder, so each one rebinds its tensors per call; capturing a graph after another
+  > decoder rebound the context gave all-zero tokens. Not wired in yet (T4), and
+  > owners have no `close()` yet (T4, CodeRabbit on #1177).
 - [ ] **T4 — Torch-free `WhisperTRT.load/transcribe`**; startup info, arch tag and
   workspace pick via cuda-python/NVML. Check: the milestone command.
 - [ ] **T5 — Measure** whole-process RSS, VRAM, startup time vs Phase 1 on the pod.
