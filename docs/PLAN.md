@@ -381,9 +381,13 @@ only the full wheel exists) and runs engines built with `VERSION_COMPATIBLE` +
 
 ### Tasks
 
-- [ ] **T1 — Builder sets VC flags** (`BuilderFlag.VERSION_COMPATIBLE`,
+- [x] **T1 — Builder sets VC flags** (`BuilderFlag.VERSION_COMPATIBLE`,
   `EXCLUDE_LEAN_RUNTIME`) through torch2trt's config (`torch2trt/torch2trt.py:729`
   creates the config; add a hook rather than monkeypatching); manifest records it.
+  Done: torch2trt gained a `builder_flags` argument (fork PR #21); the builder passes
+  both flags when the converter accepts them and `meta.builder_flags` records them.
+  Parity vs a no-flag base.en engine on the pod: identical text on all 4 clips, p50
+  158.8 → 158.4 ms, engine +17 KB. The full runtime still loads VC engines.
 - [ ] **T2 — Runtime module selection** and a clear error when a non-VC engine meets
   the lean runtime (`deserialize_cuda_engine` returns None today, silently).
 - [ ] **T3 — Requirements split**: `requirements-runtime.txt` (wyoming, numpy,
