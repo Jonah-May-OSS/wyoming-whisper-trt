@@ -419,11 +419,15 @@ only the full wheel exists) and runs engines built with `VERSION_COMPATIBLE` +
   public import, and the tests now exercise `inference.WhisperTRT` and `runtime.GraphDecoder`.
   On glados-02, 378 passed including the four Wyoming GPU cases. One optional
   faster-whisper test skipped. Ruff, ty and the class-name check passed.
-- [ ] **T6 — Faster engine builds**: load the Whisper checkpoint once per build
+- [x] **T6 — Faster engine builds**: load the Whisper checkpoint once per build
   instead of 5 times (~3.4 s of 24.9 s on base.en) and add a TensorRT timing cache
   stored next to the engine. Check: a base.en fp16 build on the pod is at least 3 s
   faster cold and faster again on a rebuild, with peak RSS no higher; parity unchanged.
   Decide on a torch-free (Rust) builder only after this.
+  Done. All four exports share one Whisper load and the fork’s timing cache beside
+  the checkpoint. Prefill alone uses optimization level 2. On glados-02 (base.en FP16),
+  median cold build (3 each) fell 92.2 → 84.2 s, cached rebuild 34.1 s, maximum RSS
+  4,597 → 4,594 MiB. All four texts matched, summed p50 −0.1% cold and flat cached.
 - [ ] **T7 — Blocking GPU waits**: set `cudaDeviceScheduleBlockingSync` before the
   CUDA context is created so syncs sleep instead of spinning (Phase 3 T1 found CPU at
   ~100% of wall while transcribing, all spin-wait). Check: on the pod, CPU ms per

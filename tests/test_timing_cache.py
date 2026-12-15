@@ -11,12 +11,16 @@ import pytest
 
 pytest.importorskip("tensorrt")  # model.py needs TRT to import
 
+from torch import nn
+
 from whisper_trt import model
 
 
-def _run(converter: Any) -> dict[str, Any]:
+def _run(converter: Any, **options: Any) -> dict[str, Any]:
     with patch.object(model.torch2trt, "torch2trt", converter):
-        model._torch2trt_convert(None, [], max_workspace_size=1 << 20)  # ty: ignore[invalid-argument-type]
+        model._torch2trt_convert(
+            nn.Identity(), [], max_workspace_size=1 << 20, **options
+        )
     return converter.seen
 
 
@@ -56,8 +60,15 @@ def test_old_torch2trt_gets_no_extra_keyword() -> None:
     assert "timing_cache_path" not in _run(_Old())
 
 
+def test_cache_follows_custom_checkpoint_directory(tmp_path: Path) -> None:
+    with (
+        patch.object(model, "get_cache_dir", return_value=tmp_path / "default"),
+        patch.object(model, "get_device_arch_tag", return_value="sm86"),
+    ):
+        seen = _run(_New(), cache_dir=tmp_path / "engines")
+    assert seen["timing_cache_path"].parent == tmp_path / "engines"
+    assert "cache_dir" not in seen
+
+
 def test_explicit_value_wins() -> None:
-    converter = _New()
-    with patch.object(model.torch2trt, "torch2trt", converter):
-        model._torch2trt_convert(None, [], timing_cache_path=None)  # ty: ignore[invalid-argument-type]
-    assert converter.seen["timing_cache_path"] is None
+    assert _run(_New(), timing_cache_path=None)["timing_cache_path"] is None
