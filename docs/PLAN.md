@@ -240,14 +240,26 @@ whole-process RSS and VRAM recorded vs Phase 1.
     load peak 1,958 → 1,474 MiB (−484 MiB, now equal to steady RSS); steady RSS −49 MiB;
     disk 386 → 252 MB (−35%). A converted `.pth` also passes parity. Gotcha: on Windows
     `mmap()` moves the mapped handle's file pointer, so engines map via their own handle.
-- [ ] **T2 — Vendored tokenizer + numpy mel** (`whisper_trt/text.py`, `whisper_trt/audio.py`).
+- [x] **T2 — Vendored tokenizer + numpy mel** (`whisper_trt/text.py`, `whisper_trt/audio.py`).
   Check: unit tests match `whisper`'s tokens and mel to fp tolerance on fixtures.
+  > `text.py` is whisper 20250625's `tokenizer.py` with style-only changes; its vocab
+  > files and `mel_filters.npz` live in `whisper_trt/assets` (packaged in setup.py).
+  > `audio.py` frames with `sliding_window_view` + `rfft`, matching `torch.stft(center=True)`
+  > to 2e-4 for 80/128 mels on speech, noise, silence and short clips. Neither imports
+  > torch, but the package `__init__` still does (via `.model`), so the tests load the
+  > modules by path until T4 makes the package import torch-free. Not wired into
+  > `model.py` yet: T4 does that, and drops the builder's `load_model` call that exists
+  > only to size the tokenizer.
 - [ ] **T3 — cuda-python engine runner + graph capture** (`whisper_trt/runtime.py`):
   buffers, shared scratch, stream capture of the step. Check: same token ids as
   Phase 1 for each fixture.
 - [ ] **T4 — Torch-free `WhisperTRT.load/transcribe`**; startup info, arch tag and
   workspace pick via cuda-python/NVML. Check: the milestone command.
 - [ ] **T5 — Measure** whole-process RSS, VRAM, startup time vs Phase 1 on the pod.
+  Also measure one engine build (base.en, fp16): wall time, peak RSS and peak VRAM,
+  split between torch2trt's share (load, trace, ONNX export) and TensorRT's builder.
+  If torch2trt's share is noticeable, rewriting it (Rust) is worth doing; if the
+  builder dominates, tune builder settings instead (workspace, tactic sources, timing cache).
 
 ### Close recap
 

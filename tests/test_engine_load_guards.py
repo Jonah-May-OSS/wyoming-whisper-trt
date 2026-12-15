@@ -10,7 +10,7 @@ torch2trt.
 Everything here mocks the TRT layer out, so these run on CPU-only CI runners.
 """
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -60,7 +60,7 @@ class _FakeCheckpoint:
         self.view: memoryview | None = None
 
     @contextmanager
-    def engine_bytes(self, name: str) -> Iterator[memoryview]:
+    def engine_bytes(self, name: str) -> Generator[memoryview, None, None]:
         _ = self.engines[name]  # an unknown name is a KeyError, as in the real one
         self.view = memoryview(b"a serialized plan")
         self.mapped = True
