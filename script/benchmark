@@ -251,14 +251,14 @@ def _engine_blob_sizes(engine_path: Path) -> dict[str, int]:
     ``decoder_engine_bytes`` is the combined decoder footprint: the three KV
     engines (cross-K/V projector, prefill, cached step).
     """
-    import torch
+    from whisper_trt.ckpt import Checkpoint
 
-    checkpoint = torch.load(engine_path, map_location="cpu")
-    decoder_keys = ("cross_kv_engine", "prefill_engine", "decoder_step_graph_engine")
-    decoder_bytes = sum(len(checkpoint[key]["engine"]) for key in decoder_keys)
+    with Checkpoint(engine_path) as ck:
+        sizes = {name: info.size for name, info in ck.engines.items()}
+    decoder_keys = ("cross_kv", "prefill", "decoder_step_graph")
     return {
-        "encoder_engine_bytes": len(checkpoint["audio_encoder_engine"]["engine"]),
-        "decoder_engine_bytes": decoder_bytes,
+        "encoder_engine_bytes": sizes.get("audio_encoder", 0),
+        "decoder_engine_bytes": sum(sizes.get(key, 0) for key in decoder_keys),
     }
 
 

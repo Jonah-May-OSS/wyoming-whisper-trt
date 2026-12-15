@@ -21,7 +21,7 @@ called on them, in order.
 """
 
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -104,9 +104,11 @@ def recorded_fixture(monkeypatch: pytest.MonkeyPatch) -> _Recorder:
     monkeypatch.setattr(model_module.torch.cuda, "stream", fake_stream_ctx)
 
     fake = _FakeModel(rec)
+    # The fakes stand in for a WhisperTRT and a torch tensor; cast so ty
+    # (>= 1.4) accepts them as the method's self and mel arguments.
     model_module.WhisperTRT._decode_mel(
-        fake,
-        _FakeMel(rec),
+        cast(Any, fake),
+        cast(Any, _FakeMel(rec)),
         language="en",
         stream=False,
         initial_prompt=None,
