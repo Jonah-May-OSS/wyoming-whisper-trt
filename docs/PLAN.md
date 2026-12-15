@@ -403,9 +403,13 @@ only the full wheel exists) and runs engines built with `VERSION_COMPATIBLE` +
   numpy and tiktoken. A test keeps shared pins and the TensorRT release in step. On
   the pod a runtime-only venv is 362 MB vs 11 GB, imports no torch/onnx/whisper, and
   transcribes the fixture through `tensorrt_lean`.
-- [ ] **T4 — Lean latency at scale**: re-check `tensorrt-lean` step latency at long
+- [x] **T4 — Lean latency at scale**: re-check `tensorrt-lean` step latency at long
   context and on a larger model (only base.en was measured). Check: parity vs the full
   runtime within +3% p50.
+  Done on glados-02 (small.en FP32, full → lean, 2 × 20 runs). All five texts matched.
+  Summed p50 was 914.9 → 916.4 ms (+0.2%). For 25.8 s of synthesized speech it was
+  420.6 → 421.2 ms, with 3.76 ms between tokens on both runtimes (86 steps, separate runs).
+  Mean load was 4.09 → 1.13 s (full ran first, cache uncontrolled), RSS 632.8 → 277.5 MiB.
 - [ ] **T5 — Drop the torch runtime class** in `model.py`: port its tests to
   `inference.WhisperTRT` (test_decode_tokens, test_no_speech_position,
   test_pipelined_decode, test_wyoming_whisper_trt:171, test_decode_stream_sync), then
