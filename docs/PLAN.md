@@ -14,12 +14,12 @@ freed is room for a larger model, which matters most on unified-memory Jetson.
 
 **Out of scope:**
 - Rewriting the server in Go/Rust *before* the torch-free runtime lands (measured
-  earlier: the Python server is not the bottleneck today). Phase 6 measures it
+  earlier: the Python server is not the bottleneck today). Phase 3 measures it
   again on the slimmed stack; a port is only planned if those numbers justify it.
 - Changing model quality, decoding strategy (greedy stays greedy) or the Wyoming
   protocol surface.
 - Jetson/iGPU getting the *lean* runtime (JetPack ships its own TensorRT; see
-  Phase 5, which only makes it torch-free if JetPack allows it).
+  Phase 6, which only makes it torch-free if JetPack allows it).
 - Deleting the stale engine files on the lab PVC (separate, needs explicit OK).
 
 **Status:** Phase 1 of 6 — in progress (approved 2026-12-14)
@@ -287,7 +287,41 @@ whole-process RSS and VRAM recorded vs Phase 1.
 
 ---
 
-## Phase 3: Lean runtime + version-compatible engines
+## Phase 3: Rust/Go vs Python benchmark on the slimmed stack
+
+**Milestone:** a written comparison (in `docs/benchmarks/`) of the torch-free Python
+runtime against a minimal Rust and/or Go prototype driving the *same* engines on
+the lab pod, giving raw numbers and % for: end-to-end transcribe p50/p99, host
+time per decode step, CPU %, RSS, startup to ready, and install size (runtime
+dependencies only; the slim images come in Phase 5). Check: the prototype passes
+`script/parity` against the Python runtime (identical text) and the benchmark
+script reproduces the table.
+
+**Decide:**
+- **Rust or Go (or both).** TensorRT has only a C++ API, so either needs a thin C
+  shim (Rust via `cxx`/bindgen, Go via cgo). Recommend: measure the Python host
+  overhead first (T1); prototype in Rust only if that overhead is a material share
+  of latency, since the cgo per-call cost (~tens of ns to 100+ ns) eats into the very
+  savings being measured.
+- **What to prototype.** Recommend the hot path only (mel → encoder → decode loop
+  → detokenize, plus a bare Wyoming TCP handler), not the full server.
+
+### Tasks
+
+- [ ] **T1 — Profile the Python host path** on the Phase 2 torch-free runtime: per-step
+  Python/ctypes overhead vs GPU time (py-spy + CUDA events), mel and tokenizer
+  cost, Wyoming handler overhead, idle RSS/CPU. Gives the upper bound any port
+  could save.
+- [ ] **T2 — Prototype** (language per the decision) against the shipped engines
+  and `manifest.json`.
+- [ ] **T3 — Benchmark** both under the same clips/runs, ABAB order, and write the
+  comparison with a go/no-go recommendation.
+
+### Close recap
+
+---
+
+## Phase 4: Lean runtime + version-compatible engines
 
 **Milestone:** The runtime imports `tensorrt_lean` (falling back to `tensorrt` when
 only the full wheel exists) and runs engines built with `VERSION_COMPATIBLE` +
@@ -313,7 +347,7 @@ only the full wheel exists) and runs engines built with `VERSION_COMPATIBLE` +
 
 ---
 
-## Phase 4: Two images
+## Phase 5: Two images
 
 **Milestone:** CI publishes `wyoming-whisper-trt` (runtime) and
 `wyoming-whisper-trt-builder`; the lab k3s deployment runs the builder as an
@@ -353,47 +387,14 @@ pod RSS/VRAM recorded vs today.
 
 ---
 
-## Phase 5: Jetson / iGPU
+## Phase 6: Jetson / iGPU
 
 **Milestone:** `Dockerfile.igpu` runs the torch-free runtime on JetPack's TensorRT
 (full runtime; lean only if JetPack ships it), with the builder as a separate
 image or stage. Check: parity on the Jetson + RSS before/after.
 
-**Decide:** whether to start this before Phase 4 closes (it shares T1–T2 of Phase 4).
+**Decide:** whether to start this before Phase 5 closes (it shares T1–T2 of Phase 5).
 Recommend after, so the x86 path is proven first.
-
-### Close recap
-
----
-
-## Phase 6: Rust/Go vs Python benchmark on the slimmed stack
-
-**Milestone:** a written comparison (in `docs/benchmarks/`) of the torch-free Python
-runtime against a minimal Rust and/or Go prototype driving the *same* engines on
-the lab pod, giving raw numbers and % for: end-to-end transcribe p50/p99, host
-time per decode step, CPU %, RSS, startup to ready, and image size. Check: the
-prototype passes `script/parity` against the Python runtime (identical text) and
-the benchmark script reproduces the table.
-
-**Decide:**
-- **Rust or Go (or both).** TensorRT has only a C++ API, so either needs a thin C
-  shim (Rust via `cxx`/bindgen, Go via cgo). Recommend: measure the Python host
-  overhead first (T1); prototype in Rust only if that overhead is a material share
-  of latency, since the cgo per-call cost (~tens of ns to 100+ ns) eats into the very
-  savings being measured.
-- **What to prototype.** Recommend the hot path only (mel → encoder → decode loop
-  → detokenize, plus a bare Wyoming TCP handler), not the full server.
-
-### Tasks
-
-- [ ] **T1 — Profile the Python host path** on the Phase 3 runtime: per-step
-  Python/ctypes overhead vs GPU time (py-spy + CUDA events), mel and tokenizer
-  cost, Wyoming handler overhead, idle RSS/CPU. Gives the upper bound any port
-  could save.
-- [ ] **T2 — Prototype** (language per the decision) against the shipped engines
-  and `manifest.json`.
-- [ ] **T3 — Benchmark** both under the same clips/runs, ABAB order, and write the
-  comparison with a go/no-go recommendation.
 
 ### Close recap
 
