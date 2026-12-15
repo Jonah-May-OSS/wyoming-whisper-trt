@@ -1,21 +1,47 @@
+x-gpu: &gpu
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            device_ids: ["${GPU_ID:-0}"]
+            capabilities: [gpu]
+  volumes:
+    - engines:${DATA_DIR:-/data}
+
 services:
+  engine-builder:
+    <<: *gpu
+    build:
+      context: .
+      target: builder
+    command:
+      - --model
+      - "${MODEL:-base}"
+      - --data-dir
+      - "${DATA_DIR:-/data}"
+      - --compute-type
+      - "${COMPUTE_TYPE:-float16}"
+    restart: "no"
+
   wyoming-whisper-trt:
-    build: .
-    container_name: wyoming-whisper-trt
+    <<: *gpu
+    build:
+      context: .
+      target: runtime
+    depends_on:
+      engine-builder:
+        condition: service_completed_successfully
     ports:
-      - 10300:10300
+      - "10300:10300"
     restart: unless-stopped
     environment:
-      MODEL:      "${MODEL:-base}"
-      LANGUAGE:   "${LANGUAGE:-auto}"
-      URI:        "${URI:-tcp://0.0.0.0:10300}"
-      DATA_DIR:   "${DATA_DIR:-/data}"
+      MODEL: "${MODEL:-base}"
+      LANGUAGE: "${LANGUAGE:-auto}"
+      URI: "${URI:-tcp://0.0.0.0:10300}"
+      DATA_DIR: "${DATA_DIR:-/data}"
       COMPUTE_TYPE: "${COMPUTE_TYPE:-float16}"
       DECODER_MODE: "${DECODER_MODE:-kv}"
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
+
+volumes:
+  engines:

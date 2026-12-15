@@ -1,0 +1,73 @@
+# Single-GPU nodes keep both containers on the same device. On mixed
+# multi-GPU nodes, pin both to the same GPU model via your device plugin.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: whisper-engines
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wyoming-whisper-trt
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: wyoming-whisper-trt
+  template:
+    metadata:
+      labels:
+        app: wyoming-whisper-trt
+    spec:
+      runtimeClassName: nvidia
+      initContainers:
+        - name: engine-builder
+          image: captnspdr/wyoming-whisper-trt-builder:latest
+          args: ["--model", "$(MODEL)", "--compute-type", "$(COMPUTE_TYPE)", "--data-dir", "$(DATA_DIR)"]
+          env: &settings
+            - name: MODEL
+              value: base
+            - name: COMPUTE_TYPE
+              value: float16
+            - name: DATA_DIR
+              value: /data
+          resources: &gpu
+            limits:
+              nvidia.com/gpu: 1
+          volumeMounts: &mounts
+            - name: engines
+              mountPath: /data
+      containers:
+        - name: server
+          image: captnspdr/wyoming-whisper-trt:latest
+          env: *settings
+          resources: *gpu
+          volumeMounts: *mounts
+          ports:
+            - name: wyoming
+              containerPort: 10300
+          readinessProbe:
+            tcpSocket:
+              port: wyoming
+      volumes:
+        - name: engines
+          persistentVolumeClaim:
+            claimName: whisper-engines
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: wyoming-whisper-trt
+spec:
+  selector:
+    app: wyoming-whisper-trt
+  ports:
+    - port: 10300
+      targetPort: wyoming

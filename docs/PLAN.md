@@ -493,9 +493,13 @@ pod RSS/VRAM recorded vs today.
   content for the NGC builder and 195 MB for the Ubuntu 24.04 server (742 MB disk).
   The isolated venv imported lean TRT without torch or full TRT. The server names
   the builder and exits when the engine is absent.
-- [ ] **T3 — Compose** one-shot `engine-builder` service with
+- [x] **T3 — Compose** one-shot `engine-builder` service with
   `depends_on: condition: service_completed_successfully`; example k8s manifest
   with the initContainer in `examples/`.
+  Done. Both Compose files pin the same GPU and share a named volume. A clean
+  RTX 4080 run built base.en FP16, started the server after builder success and
+  returned the expected lamp text 30/30 times. A second builder run reused the
+  checkpoint. The Kubernetes example passed a client dry run.
 - [ ] **T4 — CI** builds and pushes both images; README/DEPLOYMENT docs.
 - [ ] **T5 — Roll out** to the lab k3s and measure image size, pull time, startup,
   RSS, VRAM, latency vs today.
