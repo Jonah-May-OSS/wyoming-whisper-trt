@@ -89,12 +89,16 @@ class TestArchKeyedFilename:
     """The cache filename separates plans built on different architectures."""
 
     def test_filename_carries_the_arch_and_trt_tags(self) -> None:
-        with _capability(8, 6), _trt_version("11.2.1.2"):
+        with (
+            _capability(8, 6),
+            _trt_version("11.2.1.2"),
+            patch("whisper_trt.device.device_name", return_value="GeForce RTX 3050"),
+        ):
             assert (
                 get_model_filename(
                     "base.en", "float16", decoder_mode="kv", max_workspace_mb=1024
                 )
-                == "base_en_trt_float16_kvgraph4_ws1024_sm86_trt11_2_1_2.wtrt"
+                == "base_en_trt_float16_kvgraph4_ws1024_sm86_geforce-rtx-3050_trt11_2_1_2.wtrt"
             )
 
     def test_different_trt_versions_never_share_a_filename(self) -> None:

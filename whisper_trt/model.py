@@ -65,6 +65,7 @@ from .settings import (
     _MIN_WORKSPACE_MB,
     _WORKSPACE_VRAM_FRACTION,
     BuildSettings,
+    checkpoint_identity,
 )
 
 logger = logging.getLogger(__name__)
@@ -705,8 +706,7 @@ class EngineBuilder(BuildSettings):
         meta: dict[str, Any] = {
             "whisper_trt_version": __version__,
             "dims": asdict(builder.base.dims),
-            "decoder_mode": cls.effective_decoder_mode(),
-            "tensorrt_version": str(tensorrt.__version__),
+            **checkpoint_identity(cls.model),
             "builder_flags": list(engine_builder_flags()),
         }
         pos = cast(torch.Tensor, builder.base.encoder.positional_embedding)

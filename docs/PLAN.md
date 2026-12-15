@@ -21,7 +21,7 @@ freed is room for a larger model, which matters most on unified-memory Jetson.
 - Jetson/iGPU getting the *lean* runtime (JetPack ships its own TensorRT; see
   Phase 6, which only makes it torch-free if JetPack allows it).
 
-**Status:** Phase 4 of 6 — in progress, plan approved 2026-12-15 (Phase 3 T1 done; T2–T3 run after Phase 5)
+**Status:** Phase 5 of 6 — in progress, plan approved 2026-12-15 (Phase 3 T1 done; T2–T3 run after Phase 5)
 
 ### Baseline and measured potential (lab k3s pod, 12 GB sm89 GPU, TRT 11.5.0.63, base.en kv_graph fp16, 2026-12-14)
 
@@ -442,6 +442,18 @@ only the full wheel exists) and runs engines built with `VERSION_COMPATIBLE` +
 
 ### Close recap
 
+Closed 2026-12-15. The server now runs version-compatible engines with lean
+TensorRT. On glados-02, base.en FP16 matched Phase 2 on all four fixtures.
+RSS fell from 631 to 279 MiB and summed p50 rose from 68.0 to 70.1 ms.
+With blocking waits, the lamp clip used 3.16 ms of CPU per call instead of
+16.09 ms, at a cost of 0.53 ms in median latency. The 362 MB runtime environment
+served the expected transcript over Wyoming TCP without torch or full TensorRT.
+
+The builder loads Whisper once and saves TensorRT tactic timings beside the
+checkpoint. Median cold build time fell from 92.2 to 84.2 s and a cached rebuild
+took 34.1 s. Phase 5 will package the builder and server separately. A Rust
+builder remains deferred because TensorRT still drives peak memory use.
+
 ---
 
 ## Phase 5: Two images
@@ -469,8 +481,12 @@ pod RSS/VRAM recorded vs today.
 
 ### Tasks
 
-- [ ] **T1 — Builder CLI** (`python -m whisper_trt.build --model ... --data-dir ...`),
+- [x] **T1 — Builder CLI** (`python -m whisper_trt.build --model ... --data-dir ...`),
   idempotent.
+  Done. The CLI checks the manifest before importing torch. Cache filenames now
+  include the GPU name as well as SM, so existing caches rebuild once. On glados-02
+  the second base.en FP16 invocation took 0.32 s, left the checkpoint unchanged
+  and imported no torch, torch2trt or Whisper. All six identity mismatch checks passed.
 - [ ] **T2 — Dockerfile targets**: `builder` (NGC TRT base, today's venv) and
   `runtime` (ubuntu:24.04 + runtime venv only, keeping the venv-python assertion).
 - [ ] **T3 — Compose** one-shot `engine-builder` service with
