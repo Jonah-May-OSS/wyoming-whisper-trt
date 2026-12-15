@@ -277,11 +277,27 @@ whole-process RSS and VRAM recorded vs Phase 1.
   > to the engine (cold compile ~96 ms, cached init ~3 ms), CPU fallback on any
   > failure. The torch runtime class in `model.py` stays for the builder and its
   > tests (see Deferred).
-- [ ] **T5 — Measure** whole-process RSS, VRAM, startup time vs Phase 1 on the pod.
+- [x] **T5 — Measure** whole-process RSS, VRAM, startup time vs Phase 1 on the pod.
   Also measure one engine build (base.en, fp16): wall time, peak RSS and peak VRAM,
   split between torch2trt's share (load, trace, ONNX export) and TensorRT's builder.
   If torch2trt's share is noticeable, rewriting it (Rust) is worth doing; if the
   builder dominates, tune builder settings instead (workspace, tactic sources, timing cache).
+  > Done (2026-12-15, pod RTX 3050, base.en fp16, 3 runs each, start to first
+  > transcription done; "torch runtime" is main at T3, the Phase 1 runtime on the T1
+  > checkpoint). Torch runtime → torch-free: steady RSS 1,427 → 570 MiB (−857, −60%;
+  > Phase 1's own measurement was 1,479), peak RSS 1,427 → 622 MiB (−56%; the load
+  > peak is steady + 52 MiB, under T1's bound of steady RSS + one engine), device
+  > memory +1,021 → +487 MiB (−534, −52%), warm ready time 2.41 → 1.80 s (−25%). One
+  > engine build (base.en fp16, 4 engines, startup transcription included): 24.9 s
+  > wall, peak RSS 3,457 MiB, peak device +774 MiB. Split: `whisper.load_model` 4.3
+  > s (17%, called 5 times), ONNX export 4.2 s (17%), ONNX parse 0.5 s (2%),
+  > TensorRT builder 5.3 s (21%, holds the RSS and device peaks), other 10.6 s (43%:
+  > torch/TensorRT imports, the startup transcription, checkpoint write). Counting
+  > load, export and parse, the torch side is 9.0 s (36%), but 3.4 s of that is the
+  > 4 redundant `load_model` calls; export and parse alone are ~4.7 s (19%); the
+  > peaks belong to the TensorRT builder. Script: the pod's `/tmp/t5/build.py`
+  > (phase timers around `load_model`, `torch.onnx.export`, `OnnxParser.parse`,
+  > `Builder.build_*`).
 
 ### Close recap
 
@@ -406,3 +422,6 @@ Recommend after, so the x86 path is proven first.
 - Delete the torch runtime class in `model.py` once its tests are ported to
   `inference.WhisperTRT` (test_decode_tokens, test_no_speech_position,
   test_pipelined_decode, test_wyoming_whisper_trt:171, test_decode_stream_sync).
+- Engine build (from T5): `whisper.load_model` runs 5 times per base.en build (the 4
+  extra calls cost ~3.4 s of 24.9 s); load the checkpoint once and reuse it. Add a TensorRT timing cache so
+  rebuilds skip tactic timing. Do these before deciding on a torch-free (Rust) builder.
