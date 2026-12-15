@@ -212,7 +212,10 @@ def _compile(arch: int) -> tuple[bytes, str]:
     if arch in supported:
         option, kind = f"--gpu-architecture=sm_{arch}", "cubin"
     else:
-        newest = max(a for a in supported if a <= arch) if supported else arch
+        older = [a for a in supported if a <= arch]
+        if supported and not older:
+            raise GpuMelError(f"NVRTC supports no architecture at or below sm_{arch}")
+        newest = max(older) if older else arch
         option, kind = f"--gpu-architecture=compute_{newest}", "ptx"
     prog = ncheck(nvrtc.nvrtcCreateProgram(_SOURCE.encode(), b"mel.cu", 0, [], []))
     try:
@@ -323,21 +326,21 @@ class GpuMel:
         self.stream = stream
         self._cu_stream = driver.CUstream(stream.handle)
         major, minor = _compute_capability()
-        self._library, self.source = _cached_image(major * 10 + minor, cache_dir)
-        self._frames = _dcheck(
-            driver.cuKernelGetFunction(
-                _dcheck(driver.cuLibraryGetKernel(self._library, b"mel_frames"))
-            )
-        )
-        self._finish = _dcheck(
-            driver.cuKernelGetFunction(
-                _dcheck(driver.cuLibraryGetKernel(self._library, finish_name))
-            )
-        )
-        spans, weights = _sparse_filters(n_mels)
-        self._n_weights = int(weights.size)
         self._buffers: list[DeviceBuffer] = []
-        try:
+        self._library, self.source = _cached_image(major * 10 + minor, cache_dir)
+        try:  # from here on a failure unloads the library and frees the buffers
+            self._frames = _dcheck(
+                driver.cuKernelGetFunction(
+                    _dcheck(driver.cuLibraryGetKernel(self._library, b"mel_frames"))
+                )
+            )
+            self._finish = _dcheck(
+                driver.cuKernelGetFunction(
+                    _dcheck(driver.cuLibraryGetKernel(self._library, finish_name))
+                )
+            )
+            spans, weights = _sparse_filters(n_mels)
+            self._n_weights = int(weights.size)
             self._tables = self._upload(_tables())
             self._spans = self._upload(spans)
             self._weights = self._upload(weights)
@@ -450,6 +453,8 @@ class GpuMel:
 
     def close(self) -> None:
         """Free the device buffers and unload the kernels; safe to call twice."""
+        if self._buffers:  # queued launches may still read them
+            self.stream.synchronize()
         for buf in self._buffers:
             buf.free()
         self._buffers.clear()
