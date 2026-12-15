@@ -21,7 +21,7 @@ freed is room for a larger model, which matters most on unified-memory Jetson.
 - Jetson/iGPU getting the *lean* runtime (JetPack ships its own TensorRT; see
   Phase 6, which only makes it torch-free if JetPack allows it).
 
-**Status:** Phase 3 of 6 — plan awaiting approval (Phase 2 closed 2026-12-15)
+**Status:** Phase 3 of 6 — T1 done; go/no-go on the prototype awaiting decision (Phase 2 closed 2026-12-15)
 
 ### Baseline and measured potential (lab k3s pod, 12 GB sm89 GPU, TRT 11.5.0.63, base.en kv_graph fp16, 2026-12-14)
 
@@ -334,10 +334,19 @@ script reproduces the table.
 
 ### Tasks
 
-- [ ] **T1 — Profile the Python host path** on the Phase 2 torch-free runtime: per-step
+- [x] **T1 — Profile the Python host path** on the Phase 2 torch-free runtime: per-step
   Python/ctypes overhead vs GPU time (py-spy + CUDA events), mel and tokenizer
   cost, Wyoming handler overhead, idle RSS/CPU. Gives the upper bound any port
   could save.
+  - Measured 2026-12-15 on the lab pod (RTX 3050, base.en fp16, lamp clip, 30 runs
+    after 5 warm-up): wall p50 38.8 ms, p99 39.2 ms. Time blocked on the GPU
+    (stream/event syncs plus the synchronous device-to-host copies) is 36.2 ms;
+    Python host time left exposed is **2.6 ms (6.6%)**, about 0.36 ms per decode
+    step (7 steps). Detokenize 0.02 ms, encoder enqueue 0.6 ms.
+  - RSS 531 MiB (peak 649 MiB); idle CPU 0.07%. CPU is ~100% of wall while
+    transcribing because CUDA spin-waits in the syncs, not Python work.
+  - So a Rust/Go port could save at most ~2.6 ms (~7%) of latency. The spin-wait
+    CPU can be cut in Python by setting blocking sync (`cudaDeviceScheduleBlockingSync`).
 - [ ] **T2 — Prototype** (language per the decision) against the shipped engines
   and `manifest.json`.
 - [ ] **T3 — Benchmark** both under the same clips/runs, ABAB order, and write the
