@@ -24,6 +24,7 @@ from wyoming.server import AsyncServer
 
 from whisper_trt import (
     BuildSettings,
+    IncompatibleEngineError,
     WhisperTRT,
     auto_workspace_mb,
     device,
@@ -257,7 +258,7 @@ def _log_runtime_configuration(model_name: str, language: str) -> None:
     )
 
 
-def _apply_compute_type(compute_type: str) -> None:
+def _apply_compute_type(compute_type: str, *, runtime_only: bool = False) -> None:
     """Configure the builder for the requested compute type.
 
     Warns when int8 is selected, since quantizing costs accuracy that only
@@ -267,7 +268,7 @@ def _apply_compute_type(compute_type: str) -> None:
     BuildSettings.quant_mode = compute_type
     BuildSettings.fp16_mode = compute_type == "float16"
     if compute_type == "int8":
-        if not int8_available():
+        if not runtime_only and not int8_available():
             # Not fatal: an engine cached from an environment that *did* have
             # ModelOpt still loads and runs. Only a build needs it.
             logger.error(
@@ -503,7 +504,8 @@ async def main() -> None:
     device.configure_blocking_sync()
 
     # Set compute-type
-    _apply_compute_type(args.compute_type)
+    runtime_only = os.environ.get("WHISPER_TRT_RUNTIME_ONLY") == "true"
+    _apply_compute_type(args.compute_type, runtime_only=runtime_only)
 
     # Select the decoder implementation (must precede get_model_filename, which
     # keys the cache on the decoder mode).
@@ -595,20 +597,27 @@ async def main() -> None:
             )
 
         model_path = _engine_path(args.max_workspace_mb)
+        if runtime_only and not Path(model_path).is_file():
+            raise FileNotFoundError(f"Missing engine checkpoint {model_path}")
         trt_model = load_trt_model(
             model_name,
             path=model_path,
-            build=True,
+            build=not runtime_only,
             verbose=args.debug,
             language=args.language,
-            # The path is this server's own cache filename, so an unusable file
-            # there is safe to delete and rebuild.
-            repair=True,
+            repair=not runtime_only,
             fallbacks=[_engine_path(mb) for mb in fallback_mb],
         )
         logger.info("Whisper TRT model '%s' loaded successfully.", model_name)
         _log_runtime_configuration(model_name, args.language)
     except (KeyError, RuntimeError, OSError, ValueError) as err:
+        if runtime_only and isinstance(
+            err, (FileNotFoundError, IncompatibleEngineError)
+        ):
+            logger.error(
+                "Run wyoming-whisper-trt-builder on this GPU with the same model, "
+                "compute type and shared data directory before starting the server."
+            )
         logger.error("Failed to load Whisper TRT model '%s': %s", model_name, err)
         sys.exit(1)
 

@@ -2,10 +2,8 @@
 
 # ===========================================================================
 # Builder stage: full NGC TensorRT image (Python + build toolchain + the CUDA
-# devel toolkit). Creates the venv and installs requirements + torch2trt. The
-# heavyweight bits here — nvcc, CUDA headers/static libs (~3.8 GB), apt/pip
-# build tooling — are needed only to build and are NOT carried into the
-# runtime image.
+# devel toolkit). Creates the venv and installs requirements + torch2trt.
+# The build CLI writes engine checkpoints to the shared data volume.
 # ===========================================================================
 FROM nvcr.io/nvidia/tensorrt:26.11-py3 AS builder
 
@@ -24,7 +22,9 @@ COPY . /usr/src/wyoming-whisper-trt
 # Make apt resilient to a stalled mirror connection: without a timeout apt can
 # hang indefinitely on a half-open fetch (observed wedging a multi-hour build);
 # retries + a 30s timeout make it fail fast and recover instead.
-RUN printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' > /etc/apt/apt.conf.d/99network-resilience \
+ARG UBUNTU_MIRROR=archive.ubuntu.com
+RUN sed -i "s|http://archive.ubuntu.com/ubuntu|http://$UBUNTU_MIRROR/ubuntu|g" /etc/apt/sources.list.d/ubuntu.sources \
+    && printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' > /etc/apt/apt.conf.d/99network-resilience \
     && apt-get update && apt-get install -y --no-install-recommends \
         python3-venv \
         git \
@@ -48,81 +48,53 @@ RUN printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\nAcquire::https:
     # (removed above). torch import maps libnvshmem_host.so.3, which stays.
     && rm -f .venv/lib/python3*/site-packages/nvidia/nvshmem/lib/libnvshmem_device*.bc \
              .venv/lib/python3*/site-packages/nvidia/nvshmem/lib/libnvshmem_device.a \
-    # Trim caches/build leftovers so the copied venv layer stays lean.
+    # Trim caches and build leftovers from the builder image.
     && find /usr/src/wyoming-whisper-trt/.venv -type d -name __pycache__ -prune -exec rm -rf {} + \
     && rm -rf /root/.cache/pip /usr/src/wyoming-whisper-trt/.git \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# ===========================================================================
-# Runtime stage: slim Ubuntu. This tag is NOT a free-floating dependency — it
-# must stay on the same Ubuntu release as the NGC builder above.
-# nvcr.io/nvidia/tensorrt:26.07-py3 is Ubuntu 24.04 (CUDA 13.3.1, TRT
-# 11.1.0.106), so this is 24.04 and its python3.12. Ubuntu 26.04 was tried and
-# reverted: it has no python3.12 package, and installing its python3.14
-# instead left the venv interpreter unable to find its own stdlib
-# ("ModuleNotFoundError: No module named 'encodings'").
-# script/setup builds the venv with venv's POSIX default of
-# symlinks, so the .venv copied in below points at the builder's interpreter
-# path: a runtime without that exact python3.X gets a dangling symlink, and a
-# different minor version can't load the cp3XX wheels in site-packages either.
-# The verification step after the COPY below asserts this at build time rather
-# than letting it surface as a broken container at run time. Bumping this in
-# step with the NGC base is a deliberate, tested change.
-#
-# On top of the venv we need: the Python stdlib, ffmpeg (audio loading),
-# libgomp (torch OpenMP), and
-# ca-certificates (TLS trust store — the model is downloaded over HTTPS on
-# first run; without it that fetch fails with CERTIFICATE_VERIFY_FAILED —
-# unlike the NGC base, plain ubuntu ships no CA bundle). libcuda.so and
-# nvidia-smi are injected by the NVIDIA container runtime. This drops the
-# ~3.8 GB CUDA devel toolkit and the build toolchain from the image.
-# ===========================================================================
-FROM ubuntu:26.04 AS runtime
+ENTRYPOINT [".venv/bin/python", "-m", "whisper_trt.build"]
+CMD []
 
-RUN printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' > /etc/apt/apt.conf.d/99network-resilience \
+# ===========================================================================
+# Wyoming sends PCM directly. The file decoder (ffmpeg) is only needed
+# by offline scripts, which are not part of the serving image.
+# ===========================================================================
+FROM ubuntu:24.04 AS runtime
+
+ARG UBUNTU_MIRROR=archive.ubuntu.com
+RUN sed -i "s|http://archive.ubuntu.com/ubuntu|http://$UBUNTU_MIRROR/ubuntu|g" /etc/apt/sources.list.d/ubuntu.sources \
+    && printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' > /etc/apt/apt.conf.d/99network-resilience \
     && apt-get update && apt-get install -y --no-install-recommends \
-        python3 \
-        python3.12 \
-        ffmpeg \
+        python3-venv \
         libgomp1 \
         ca-certificates \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# Make the GPU visible when the caller doesn't set these (the NVIDIA runtime
-# reads them to inject the driver, libcuda and nvidia-smi). "utility" provides
-# nvidia-smi, which run.sh uses to key the engine cache by GPU arch.
+# The NVIDIA container runtime injects the driver and GPU devices.
 ENV NVIDIA_VISIBLE_DEVICES=all \
-    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    WHISPER_TRT_RUNTIME_ONLY=true
 
-# Bring over the built application + self-contained venv.
-COPY --from=builder /usr/src/wyoming-whisper-trt /usr/src/wyoming-whisper-trt
+WORKDIR /usr/src/wyoming-whisper-trt
 
-# Assert the relocated venv actually runs on this base. The venv's interpreter
-# is a symlink back to the builder's python, and site-packages holds cp3XX
-# wheels, so a runtime whose python minor version differs from the builder's
-# produces an image that only fails when a container starts. Catch it here.
-RUN set -eu; \
-    # The app is not pip-installed into the venv (script/setup installs
-    # requirements + torch2trt only), so wyoming_whisper_trt resolves via the
-    # working directory, exactly as run.sh does before launching it.
-    cd /usr/src/wyoming-whisper-trt; \
-    py=/usr/src/wyoming-whisper-trt/.venv/bin/python3; \
-    if ! "$py" -c 'import sys; print("venv python:", sys.version)'; then \
-        echo "ERROR: the venv interpreter does not run on this runtime base." >&2; \
-        echo "It resolves to: $(readlink -f "$py" 2>/dev/null || echo '<dangling>')" >&2; \
-        echo "This runtime provides: $(ls -d /usr/lib/python3.* 2>/dev/null | tr '\n' ' ')" >&2; \
-        echo "The runtime python minor version must match the NGC builder's." >&2; \
-        exit 1; \
-    fi; \
-    # Beyond "does it import": pip can resolve a CPU-only torch, and tensorrt
-    # can install as a wheel whose libraries never load. Either produces an
-    # image that starts, listens, accepts audio and quietly transcribes on the
-    # CPU. Assert both here, at build time, instead of discovering it as a
-    # mysteriously slow container.
-    "$py" -c 'import tensorrt, torch, wyoming_whisper_trt; assert torch.version.cuda, "torch has no CUDA build: " + torch.__version__; print("verified: torch", torch.__version__, "cuda", torch.version.cuda, "tensorrt", tensorrt.__version__)'
+COPY requirements-runtime.txt ./
+RUN python3 -m venv .venv \
+    && .venv/bin/python -m pip install --no-cache-dir -r requirements-runtime.txt
 
-WORKDIR /
-COPY ./run.sh ./
+# The server uses the inference modules and tokenizer and mel assets.
+COPY whisper_trt/__init__.py whisper_trt/__version__.py whisper_trt/_quant.py \
+     whisper_trt/audio.py whisper_trt/cache.py whisper_trt/ckpt.py \
+     whisper_trt/device.py whisper_trt/errors.py whisper_trt/gpu_mel.py \
+     whisper_trt/inference.py whisper_trt/runtime.py whisper_trt/settings.py \
+     whisper_trt/text.py ./whisper_trt/
+COPY whisper_trt/assets/ ./whisper_trt/assets/
+COPY wyoming_whisper_trt/ ./wyoming_whisper_trt/
+COPY run.sh /run.sh
+
+# Check isolation and native wheel imports without requiring a GPU at build time.
+RUN .venv/bin/python -c 'import sys; assert sys.prefix != sys.base_prefix; print("venv Python:", sys.version)' \
+    && .venv/bin/python -c 'import importlib.util; import tensorrt_lean; import wyoming_whisper_trt.__main__; from whisper_trt import runtime; assert all(importlib.util.find_spec(name) is None for name in ("torch", "tensorrt")); print("TensorRT lean:", tensorrt_lean.__version__)'
 
 EXPOSE 10300
 

@@ -487,8 +487,12 @@ pod RSS/VRAM recorded vs today.
   include the GPU name as well as SM, so existing caches rebuild once. On glados-02
   the second base.en FP16 invocation took 0.32 s, left the checkpoint unchanged
   and imported no torch, torch2trt or Whisper. All six identity mismatch checks passed.
-- [ ] **T2 — Dockerfile targets**: `builder` (NGC TRT base, today's venv) and
+- [x] **T2 — Dockerfile targets**: `builder` (NGC TRT base, today's venv) and
   `runtime` (ubuntu:24.04 + runtime venv only, keeping the venv-python assertion).
+  Done. Built both linux/amd64 targets. Docker reported 12.6 GB of compressed
+  content for the NGC builder and 195 MB for the Ubuntu 24.04 server (742 MB disk).
+  The isolated venv imported lean TRT without torch or full TRT. The server names
+  the builder and exits when the engine is absent.
 - [ ] **T3 — Compose** one-shot `engine-builder` service with
   `depends_on: condition: service_completed_successfully`; example k8s manifest
   with the initContainer in `examples/`.
