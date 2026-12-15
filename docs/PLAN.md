@@ -500,7 +500,10 @@ pod RSS/VRAM recorded vs today.
   RTX 4080 run built base.en FP16, started the server after builder success and
   returned the expected lamp text 30/30 times. A second builder run reused the
   checkpoint. The Kubernetes example passed a client dry run.
-- [ ] **T4 — CI** builds and pushes both images; README/DEPLOYMENT docs.
+- [x] **T4 — CI** builds and pushes both images; README/DEPLOYMENT docs.
+  Done. The release workflow builds and pushes both targets for linux/amd64 and
+  linux/arm64 under matching release tags. README.md and DEPLOYMENT.md cover the
+  volume, GPU selection, first build and upgrades. Publication awaits a release.
 - [ ] **T5 — Roll out** to the lab k3s and measure image size, pull time, startup,
   RSS, VRAM, latency vs today.
 
