@@ -418,6 +418,43 @@ class AudioEncoder:
         self._mel: DeviceBuffer | None = None
         self.output: DeviceBuffer | None = None
 
+    def _bind(self, mel: DeviceBuffer, pos: DeviceBuffer, out: DeviceBuffer) -> None:
+        self.engine.bind(self._mel_name, mel)
+        self.engine.bind(self._pos_name, pos)
+        self.engine.bind(self._out_name, out)
+
+    def _setup(self, mel: np.ndarray, n_audio_ctx: int) -> None:
+        """Size the buffers for ``mel``; publishes them only once all succeed.
+
+        The old buffers are dropped first, so a failure leaves no buffers and
+        the next call, whatever its shape, runs the setup again.
+        """
+        for buf in (self._mel, self._pos, self.output):
+            if buf is not None:
+                buf.free()
+        self._mel = self._pos = self.output = None
+        made: list[DeviceBuffer] = []
+        try:
+            mel_buf = DeviceBuffer(mel.shape, mel.dtype)
+            made.append(mel_buf)
+            table = self._table[-n_audio_ctx:]
+            pos = DeviceBuffer(table.shape, self.engine.dtype(self._pos_name))
+            made.append(pos)
+            pos.upload(table, self.stream)
+            # Binding the inputs fixes their shapes, which the output shape
+            # query needs.
+            self.engine.bind(self._mel_name, mel_buf)
+            self.engine.bind(self._pos_name, pos)
+            out_shape = self.engine.output_shape(self._out_name)
+            out = DeviceBuffer(out_shape, self.engine.dtype(self._out_name))
+            made.append(out)
+        except BaseException:
+            self.stream.synchronize()
+            for buf in made:
+                buf.free()
+            raise
+        self._mel, self._pos, self.output = mel_buf, pos, out
+
     def encode(self, mel: np.ndarray) -> DeviceBuffer:
         """Encode ``mel`` [1, n_mels, n_frames]; returns the static feature buffer.
 
@@ -430,19 +467,13 @@ class AudioEncoder:
             mel = mel[None]
         n_audio_ctx = mel.shape[2] // 2
         if self._mel is None or self._mel.shape != mel.shape:
-            for buf in (self._mel, self._pos, self.output):
-                if buf is not None:
-                    buf.free()
-            self._mel = DeviceBuffer(mel.shape, mel.dtype)
-            table = self._table[-n_audio_ctx:]
-            self._pos = DeviceBuffer(table.shape, self.engine.dtype(self._pos_name))
-            self._pos.upload(table, self.stream)
-            self.engine.bind(self._mel_name, self._mel)
-            self.engine.bind(self._pos_name, self._pos)
-            out_shape = self.engine.output_shape(self._out_name)
-            self.output = DeviceBuffer(out_shape, self.engine.dtype(self._out_name))
-            self.engine.bind(self._out_name, self.output)
+            self._setup(mel, n_audio_ctx)
+        assert self._mel is not None
+        assert self._pos is not None
         assert self.output is not None
+        # The context belongs to the engine set, so rebind on every call in
+        # case another encoder on the same engine bound its own buffers.
+        self._bind(self._mel, self._pos, self.output)
         self._mel.upload(mel, self.stream)
         self.engine.execute(self.stream)
         return self.output
