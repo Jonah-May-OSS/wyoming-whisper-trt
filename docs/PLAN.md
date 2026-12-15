@@ -14,14 +14,15 @@ freed is room for a larger model, which matters most on unified-memory Jetson.
 
 **Out of scope:**
 - Rewriting the server in Go/Rust *before* the torch-free runtime lands (measured
-  earlier: the Python server is not the bottleneck today). Phase 3 measures it
-  again on the slimmed stack; a port is only planned if those numbers justify it.
+  earlier: the Python server is not the bottleneck today). Revisit Phase 3 on the slimmed
+  stack after Wyoming-GLaDOS. Any port would ship as a major version.
 - Changing model quality, decoding strategy (greedy stays greedy) or the Wyoming
   protocol surface.
 - Jetson/iGPU getting the *lean* runtime (JetPack ships its own TensorRT; see
   Phase 6, which only makes it torch-free if JetPack allows it).
 
-**Status:** Phase 5 of 6 — in progress, plan approved 2026-12-15 (Phase 3 T1 done; T2–T3 run after Phase 5)
+**Status:** Phase 5 is the final slimming phase for 1.5.0. Wyoming-GLaDOS follows.
+Phase 3 T2–T3 and Phase 6 are deferred.
 
 ### Baseline and measured potential (lab k3s pod, 12 GB sm89 GPU, TRT 11.5.0.63, base.en kv_graph fp16, 2026-12-14)
 
@@ -323,11 +324,10 @@ dependencies only; the slim images come in Phase 5). Check: the prototype passes
 `script/parity` against the Python runtime (identical text) and the benchmark
 script reproduces the table.
 
-**Decided (2026-12-15):** T1 is done now; T2–T3 wait until Phase 5 closes. The
-port's goal is a smaller image, RSS and CPU, not latency, and today the NVIDIA libraries
-(TensorRT 4.5 GB, 289 MiB RSS) dwarf the Python share (~150 MB, ≤170 MiB). After Phase
-4's lean runtime and Phase 5's slim image, re-run T1's breakdown and prototype Rust
-against that floor.
+**Deferred (2026-12-15).** T1 measured the original Python path. After the
+Wyoming-GLaDOS slimming work, repeat the breakdown on both slim servers before
+choosing a language or building a prototype. Any rewrite would ship in a new
+major version of the affected server.
 
 **Decide:**
 - **Rust or Go (or both).** TensorRT has only a C++ API, so either needs a thin C
@@ -361,7 +361,7 @@ against that floor.
     3.0 GB; Python, numpy and cuda-python are ~100-150 MB of it. torch/triton
     (2.2 GB) are build-only and go in Phase 5. The NVIDIA libraries are the image
     floor for any language until Phase 4's lean runtime shrinks them.
-- [ ] **T2 — Prototype** (after Phase 5; language per the decision) against the shipped engines
+- [ ] **T2 — Prototype** (deferred, language undecided) against the shipped engines
   and `manifest.json`.
 - [ ] **T3 — Benchmark** both under the same clips/runs, ABAB order, and write the
   comparison with a go/no-go recommendation.
@@ -506,6 +506,14 @@ pod RSS/VRAM recorded vs today.
   volume, GPU selection, first build and upgrades. Publication awaits a release.
 - [ ] **T5 — Roll out** to the lab k3s and measure image size, pull time, startup,
   RSS, VRAM, latency vs today.
+  On glados-02 (RTX 3050, base.en FP16), the compressed server went from 6.79 GB
+  to 195 MB, RSS from 2,559 to 350 MiB and VRAM from 596 to 450 MiB. Cold start
+  to listening fell from 137 to 108 s including the build. Reusing the engine
+  took 3 s and settled at 288 MiB RSS. The lamp clip matched 30/30 per run
+  (five warmups, Wyoming AudioStop to transcript p50 23.56 → 20.63 ms,
+  20.59 ms after restart). The separate builder was 12.58 GB. Local export,
+  SSH transfer and import took 24.9 s for the server and 1,039 s for the builder.
+  Registry pulls await the 1.5.0 images.
 
 ### Close recap
 
@@ -517,8 +525,8 @@ pod RSS/VRAM recorded vs today.
 (full runtime; lean only if JetPack ships it), with the builder as a separate
 image or stage. Check: parity on the Jetson + RSS before/after.
 
-**Decide:** whether to start this before Phase 5 closes (it shares T1–T2 of Phase 5).
-Recommend after, so the x86 path is proven first.
+**Deferred (2026-12-15).** Keep the existing JetPack deployment path in 1.5.0.
+Revisit the split when a Jetson is available for on-device checks.
 
 ### Close recap
 
@@ -526,4 +534,5 @@ Recommend after, so the x86 path is proven first.
 
 ## Deferred
 
-- None.
+- Phase 3 T2–T3 — revisit Rust/Go after Wyoming-GLaDOS. Any port is a major release.
+- Phase 6 — Jetson/iGPU builder and runtime split, including on-device validation.
