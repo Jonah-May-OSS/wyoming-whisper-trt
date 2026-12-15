@@ -32,13 +32,11 @@ import importlib.resources
 import inspect
 import logging
 import os
-import pickle
 import re
 import sys
 import tempfile
 import time
 import wave
-import zipfile
 
 if sys.platform != "win32":  # Windows cannot unlink an open file anyway.
     import fcntl
@@ -70,6 +68,7 @@ from ._decoder import (
     TextDecoderTRTKVGraph,
 )
 from .cache import get_cache_dir, make_cache_dir
+from .ckpt import Checkpoint, CheckpointFormatError, write_checkpoint
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
@@ -202,17 +201,33 @@ def get_trt_version_tag() -> str:
     return "trt" + re.sub(r"[^0-9A-Za-z]+", "_", str(tensorrt.__version__))
 
 
+def _engine_state(ck: Checkpoint, name: str, plan: memoryview) -> dict[str, Any]:
+    """Build the ``TRTModule.state_dict()`` shape torch2trt loads from."""
+    info = ck.engines[name]
+    state: dict[str, Any] = {
+        "engine": plan,
+        "input_names": list(info.input_names),
+        "output_names": list(info.output_names),
+    }
+    # torch2trt tests for the key, not for None, so absent must stay absent.
+    if info.input_flattener is not None:
+        state["input_flattener"] = info.input_flattener
+    if info.output_flattener is not None:
+        state["output_flattener"] = info.output_flattener
+    return state
+
+
 def _load_engine_module(
-    checkpoint: dict[str, Any], key: str, what: str, device_memory: Any = None
+    ck: Checkpoint, name: str, what: str, device_memory: Any = None
 ) -> Any:
     """Deserialize one TRT engine out of a checkpoint into a TRTModule.
 
-    The engine state is *popped* from ``checkpoint`` and dropped as soon as
-    ``deserialize_cuda_engine`` has consumed it. Each entry is a host bytearray
-    holding a whole serialized plan (GB-scale for the large family), and
-    ``deserialize_cuda_engine`` makes its own copy — so holding every blob until
-    ``load`` returns doubles the peak for no reason. Popping keeps at most one
-    serialized plan live at a time.
+    The plan is read through a read-only mmap of just that engine's bytes in
+    the checkpoint, and unmapped as soon as ``deserialize_cuda_engine`` has
+    consumed it. Each plan is GB-scale for the large family and
+    ``deserialize_cuda_engine`` makes its own copy, so mapping one engine at a
+    time keeps at most one serialized plan resident, and only as page cache
+    the kernel can drop, never as a private heap copy.
 
     ``TRTModule._load_from_state_dict`` leaves ``engine`` as ``None`` when
     ``deserialize_cuda_engine`` fails, which otherwise only surfaces later as
@@ -229,10 +244,15 @@ def _load_engine_module(
     every single transcription for the next five days died in torch2trt with
     ``AttributeError: 'NoneType' object has no attribute 'set_tensor_address'``.
     """
-    engine_state = checkpoint.pop(key)
     module = _new_trt_module(device_memory=device_memory).cuda()
-    module.load_state_dict(engine_state)
-    del engine_state
+    with ck.engine_bytes(name) as plan:
+        state = _engine_state(ck, name, plan)
+        try:
+            module.load_state_dict(state)
+        finally:
+            # The mmap cannot close while a view of it is still referenced.
+            state.clear()
+            del state
     _reclaim_memory()
     if getattr(module, "engine", None) is None:
         raise IncompatibleEngineError(
@@ -404,10 +424,14 @@ def _reclaim_memory() -> None:
         _MALLOC_TRIM(0)
 
 
+# The audio encoder's positional embedding, the one non-engine tensor a
+# checkpoint carries (the decoder's tables live inside its engines).
+_POS_EMBED_ARRAY = "audio_encoder.positional_embedding"
+
 # Suffix of a checkpoint being written. Cache discovery matches names ending in
 # the checkpoint extension only, so these are never mistaken for an engine.
 _TMP_SUFFIX = ".tmp"
-# A temporary checkpoint only exists for the seconds torch.save takes, and its
+# A temporary checkpoint only exists for the seconds the write takes, and its
 # mtime moves while it is written. One untouched for this long belongs to a
 # builder that was killed (OOM, eviction) before its cleanup ran.
 _ABANDONED_TMP_SECONDS = 3600
@@ -1479,11 +1503,11 @@ class WhisperTRTBuilder:
         # (ONNX protobuf, TRT parser/builder) before the next load_model, so a
         # finished engine's memory doesn't overlap the next engine's
         # model-sized load transient and inflate the peak.
-        engines = {"cross_kv_engine": cls.build_cross_kv_engine().state_dict()}
+        engines = {"cross_kv": cls.build_cross_kv_engine().state_dict()}
         _reclaim_memory()
-        engines["prefill_engine"] = cls.build_prefill_engine().state_dict()
+        engines["prefill"] = cls.build_prefill_engine().state_dict()
         _reclaim_memory()
-        engines["decoder_step_graph_engine"] = (
+        engines["decoder_step_graph"] = (
             cls.build_decoder_step_graph_engine().state_dict()
         )
         _reclaim_memory()
@@ -1504,18 +1528,18 @@ class WhisperTRTBuilder:
         # the small harvested tensors are kept alive by the dicts below.
         base = load_model(cls.model)
         cls._dims = base.dims  # cache so the build methods don't reload for dims
-        checkpoint: dict[str, Any] = {
+        meta: dict[str, Any] = {
             "whisper_trt_version": __version__,
             "dims": asdict(base.dims),
             "decoder_mode": cls.effective_decoder_mode(),
-            "audio_encoder_extra_state": cls.get_audio_encoder_extra_state(base),
+            "tensorrt_version": str(tensorrt.__version__),
         }
-        del base
+        pos = cls.get_audio_encoder_extra_state(base)["positional_embedding"]
+        arrays = {_POS_EMBED_ARRAY: pos.detach().cpu().numpy()}
+        del base, pos
         _reclaim_memory()
-        checkpoint.update(cls._build_decoder_engines())
-        checkpoint["audio_encoder_engine"] = (
-            cls.build_audio_encoder_engine().state_dict()
-        )
+        engines = cls._build_decoder_engines()
+        engines["audio_encoder"] = cls.build_audio_encoder_engine().state_dict()
         _reclaim_memory()
         # Write beside the target and rename into place, so a build killed
         # mid-write (OOM, pod eviction) never leaves a truncated checkpoint at
@@ -1541,7 +1565,7 @@ class WhisperTRTBuilder:
                 raise
         try:
             with os.fdopen(fd, "wb") as f:
-                torch.save(checkpoint, f)
+                write_checkpoint(f, meta=meta, engines=engines, arrays=arrays)
                 f.flush()
                 os.fsync(f.fileno())
                 os.replace(tmp_path, output_path)
@@ -1564,28 +1588,27 @@ class WhisperTRTBuilder:
     @classmethod
     def _load_audio_encoder(
         cls,
-        checkpoint: dict[str, Any],
+        ck: Checkpoint,
         device_memory: Any = None,
     ) -> AudioEncoderTRT:
         """Construct AudioEncoderTRT from a serialized checkpoint."""
         audio_encoder_engine = _load_engine_module(
-            checkpoint, "audio_encoder_engine", "audio_encoder", device_memory
+            ck, "audio_encoder", "audio_encoder", device_memory
         )
-        audio_state = checkpoint["audio_encoder_extra_state"]
         return AudioEncoderTRT(
             audio_encoder_engine,
-            audio_state["positional_embedding"],
+            torch.from_numpy(ck.array(_POS_EMBED_ARRAY)),
         )
 
     @classmethod
     def _load_text_decoder(
         cls,
-        checkpoint: dict[str, Any],
+        ck: Checkpoint,
         dims: ModelDimensions,
         device_memory: Any = None,
     ) -> TextDecoderTRTKVGraph:
         """Construct the runtime text decoder from a "kv_graph" checkpoint."""
-        mode = checkpoint.get("decoder_mode")
+        mode = ck.meta.get("decoder_mode")
         if mode != "kv_graph":
             # Older "kv" (dynamic-shape step) and "simple" (full-recompute)
             # checkpoints carry engines no runtime decoder reads any more.
@@ -1595,19 +1618,14 @@ class WhisperTRTBuilder:
                 f"Checkpoint decoder_mode {mode!r} is no longer supported; "
                 "delete the file and let it rebuild."
             )
-        cross_kv_engine = _load_engine_module(
-            checkpoint, "cross_kv_engine", "cross_kv", device_memory
-        )
+        cross_kv_engine = _load_engine_module(ck, "cross_kv", "cross_kv", device_memory)
         prefill_engine = None
         if cls.load_prefill_engine:
             prefill_engine = _load_engine_module(
-                checkpoint, "prefill_engine", "prefill", device_memory
+                ck, "prefill", "prefill", device_memory
             )
         graph_step_engine = _load_engine_module(
-            checkpoint,
-            "decoder_step_graph_engine",
-            "decoder_step_graph",
-            device_memory,
+            ck, "decoder_step_graph", "decoder_step_graph", device_memory
         )
         return TextDecoderTRTKVGraph(
             DecoderEngines(
@@ -1623,28 +1641,14 @@ class WhisperTRTBuilder:
     @torch.no_grad()
     def load(cls, trt_model_path: str) -> WhisperTRT:
         """Load a TensorRT checkpoint from disk into a ready-to-run model."""
-        # map_location="cpu": every tensor in the checkpoint is either small
-        # (the harvested embeddings/masks, moved to the device explicitly below)
-        # or a host-side serialized plan. Letting torch restore them onto the
-        # GPU only to have the engines' own device allocations land on top of
-        # them raises the load-time peak for nothing.
-        # weights_only=True: a checkpoint is an untrusted file on disk, and
-        # unrestricted unpickling would execute whatever it carries. Everything
-        # these hold survives the restricted unpickler -- tensors, dicts,
-        # OrderedDicts, primitives, and the bytearray TensorRT plans.
+        # A checkpoint is an untrusted file on disk, which is why it is a zip of
+        # raw plans, .npy arrays and a JSON manifest rather than a pickle:
+        # reading one can execute nothing. Engines are mapped one at a time
+        # straight out of the file (see _load_engine_module), so nothing but
+        # the manifest and the small embedding is ever read into the heap.
         try:
-            checkpoint = torch.load(
-                trt_model_path, map_location="cpu", weights_only=True
-            )
-            dims = ModelDimensions(**checkpoint["dims"])
-        except (
-            RuntimeError,
-            EOFError,
-            KeyError,
-            TypeError,
-            pickle.UnpicklingError,
-            zipfile.BadZipFile,
-        ) as err:
+            ck = Checkpoint(trt_model_path)
+        except CheckpointFormatError as err:
             # A truncated or foreign file is as dead as a plan for another GPU:
             # route it to load_trt_model's discard-and-rebuild path. OSError
             # (permissions, a missing mount) is deliberately not caught -- the
@@ -1652,16 +1656,27 @@ class WhisperTRTBuilder:
             raise IncompatibleEngineError(
                 f"Unreadable TRT checkpoint at {trt_model_path}: {err}"
             ) from err
-        # One scratch pool for every engine in this checkpoint. The pool is
-        # referenced by each TRTModule, so it stays alive as long as the
-        # contexts that point into it — it must not outlive them or be dropped
-        # first. Engines run strictly one at a time here (encode, then the
-        # decode loop), which is the condition sharing requires.
-        device_memory = _new_shared_device_memory()
-        encoder = cls._load_audio_encoder(checkpoint, device_memory)
-        decoder = cls._load_text_decoder(checkpoint, dims, device_memory)
-        # The engines are deserialized; only the small extra-state dicts remain.
-        del checkpoint
+        with ck:
+            try:
+                dims = ModelDimensions(**ck.meta["dims"])
+            except (KeyError, TypeError) as err:
+                raise IncompatibleEngineError(
+                    f"Unreadable TRT checkpoint at {trt_model_path}: {err!r}"
+                ) from err
+            # One scratch pool for every engine in this checkpoint. The pool is
+            # referenced by each TRTModule, so it stays alive as long as the
+            # contexts that point into it — it must not outlive them or be
+            # dropped first. Engines run strictly one at a time here (encode,
+            # then the decode loop), which is the condition sharing requires.
+            device_memory = _new_shared_device_memory()
+            try:
+                encoder = cls._load_audio_encoder(ck, device_memory)
+                decoder = cls._load_text_decoder(ck, dims, device_memory)
+            except (CheckpointFormatError, KeyError) as err:
+                # A missing engine or a corrupt (CRC-failing) plan.
+                raise IncompatibleEngineError(
+                    f"Unreadable TRT checkpoint at {trt_model_path}: {err!r}"
+                ) from err
         _reclaim_memory()
         if device_memory is not None:
             logger.debug(
@@ -1759,17 +1774,17 @@ class LargeV3TurboBuilder(WhisperTRTBuilder):
 
 
 MODEL_FILENAMES = {
-    "tiny.en": "tiny_en_trt.pth",
-    "base.en": "base_en_trt.pth",
-    "small.en": "small_en_trt.pth",
-    "tiny": "tiny_trt.pth",
-    "base": "base_trt.pth",
-    "small": "small_trt.pth",
-    "medium": "medium_trt.pth",
-    "large": "large_trt.pth",
-    "large-v2": "large_v2_trt.pth",
-    "large-v3": "large_v3_trt.pth",
-    "large-v3-turbo": "large_v3_turbo_trt.pth",
+    "tiny.en": "tiny_en_trt.wtrt",
+    "base.en": "base_en_trt.wtrt",
+    "small.en": "small_en_trt.wtrt",
+    "tiny": "tiny_trt.wtrt",
+    "base": "base_trt.wtrt",
+    "small": "small_trt.wtrt",
+    "medium": "medium_trt.wtrt",
+    "large": "large_trt.wtrt",
+    "large-v2": "large_v2_trt.wtrt",
+    "large-v3": "large_v3_trt.wtrt",
+    "large-v3-turbo": "large_v3_turbo_trt.wtrt",
 }
 
 MODEL_BUILDERS = {
@@ -1845,7 +1860,7 @@ def get_model_filename(
     Returns:
         str: Filename with the quant mode, schema, workspace, GPU architecture,
             and TensorRT version embedded
-            (e.g. "tiny_trt_float16_kvgraph4_ws1024_sm89_trt11_2_1_2.pth").
+            (e.g. "tiny_trt_float16_kvgraph4_ws1024_sm89_trt11_2_1_2.wtrt").
 
     Raises:
         RuntimeError: If ``name`` is not a recognised model name or if

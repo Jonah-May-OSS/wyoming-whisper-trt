@@ -226,11 +226,20 @@ whole-process RSS and VRAM recorded vs Phase 1.
     glados-02 (main at d5ab71a, two checkouts, one base.en checkpoint): PARITY OK, text
     identical on all 4 clips, p50 total 160.8 vs 161.1 ms (+0.2%), load 4.98 vs 5.01 s,
     RSS 1,448 vs 1,450 MiB. The JSON records both trees. The pod-only patch is retired.
-- [ ] **T1 — Checkpoint converter + reader** (`whisper_trt/ckpt.py`): write the new
+- [x] **T1 — Checkpoint converter + reader** (`whisper_trt/ckpt.py`): write the new
   format from the builder; read it with no torch. Stream engines into deserialize
   rather than holding every engine's bytes at once: the Phase 1 load peak is 389 MiB
   over steady RSS at fp16 (1,959 vs 1,479 MiB on base.en). Check: round-trip test,
   and T5 shows the load peak no higher than steady RSS + one engine.
+  - *Done:* `.wtrt` is an uncompressed zip (`manifest.json`, raw engine plans, `.npy`
+    arrays); the reader mmaps one engine at a time, CRC-checks it and loads numpy with
+    `allow_pickle=False`. `python -m whisper_trt.ckpt convert|info` converts Phase 1
+    `.pth` files; a legacy `.pth` at load raises `IncompatibleEngineError` (rebuild path),
+    and the new filename means old caches are never misread. GPU check on glados-02
+    (base.en): PARITY OK on all 4 clips; p50 69.9 → 69.8 ms; load 2.76 → 0.98 s (−65%);
+    load peak 1,958 → 1,474 MiB (−484 MiB, now equal to steady RSS); steady RSS −49 MiB;
+    disk 386 → 252 MB (−35%). A converted `.pth` also passes parity. Gotcha: on Windows
+    `mmap()` moves the mapped handle's file pointer, so engines map via their own handle.
 - [ ] **T2 — Vendored tokenizer + numpy mel** (`whisper_trt/text.py`, `whisper_trt/audio.py`).
   Check: unit tests match `whisper`'s tokens and mel to fp tolerance on fixtures.
 - [ ] **T3 — cuda-python engine runner + graph capture** (`whisper_trt/runtime.py`):
