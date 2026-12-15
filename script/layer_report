@@ -157,12 +157,12 @@ def _print_report(report: dict[str, Any], list_layers: bool) -> None:
 def _cached_engine_path(args: argparse.Namespace) -> Path:
     """Resolve the cached engine path for the requested model/compute config."""
     from whisper_trt.cache import get_cache_dir
-    from whisper_trt.model import WhisperTRTBuilder, get_model_filename
+    from whisper_trt.settings import BuildSettings, get_model_filename
 
     workspace_mb = (
         args.max_workspace_mb
         if args.max_workspace_mb is not None
-        else (WhisperTRTBuilder.max_workspace_size >> 20)
+        else (BuildSettings.max_workspace_size >> 20)
     )
     return Path(get_cache_dir()) / get_model_filename(
         args.model, args.compute_type, args.decoder_mode, max_workspace_mb=workspace_mb

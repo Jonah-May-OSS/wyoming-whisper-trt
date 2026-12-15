@@ -265,8 +265,18 @@ whole-process RSS and VRAM recorded vs Phase 1.
   > encoder, so each one rebinds its tensors per call; capturing a graph after another
   > decoder rebound the context gave all-zero tokens. Not wired in yet (T4), and
   > owners have no `close()` yet (T4, CodeRabbit on #1177).
-- [ ] **T4 — Torch-free `WhisperTRT.load/transcribe`**; startup info, arch tag and
+- [x] **T4 — Torch-free `WhisperTRT.load/transcribe`**; startup info, arch tag and
   workspace pick via cuda-python/NVML. Check: the milestone command.
+  > Done: the serving path (`inference.WhisperTRT`, `device`, `settings`, `runtime`)
+  > imports no torch, torch2trt or whisper (`LOADED []`). Pod (RTX 3050, base.en):
+  > steady RSS 1437.1 → 547.1 MiB (−62%), HWM 665.0 MiB, load 0.97 → 0.55 s, total
+  > p50 160.0 → 159.0 ms (−0.6%), PARITY OK, pytest 367 passed. CPU mel computes only
+  > frames that touch audio (3 s clip 10.3 → 0.59 ms). New GPU mel (`gpu_mel.py`,
+  > NVRTC kernel writing the encoder input in place): 30 s window 0.75 ms vs 9.3 ms
+  > CPU, within 1e-3 (f16) of the CPU mel, +3.5 MB device memory, cubin cached next
+  > to the engine (cold compile ~96 ms, cached init ~3 ms), CPU fallback on any
+  > failure. The torch runtime class in `model.py` stays for the builder and its
+  > tests (see Deferred).
 - [ ] **T5 — Measure** whole-process RSS, VRAM, startup time vs Phase 1 on the pod.
   Also measure one engine build (base.en, fp16): wall time, peak RSS and peak VRAM,
   split between torch2trt's share (load, trace, ONNX export) and TensorRT's builder.
@@ -392,3 +402,6 @@ the benchmark script reproduces the table.
 ## Deferred
 
 - Delete the stale engine checkpoints on the lab PVC — needs explicit approval.
+- Delete the torch runtime class in `model.py` once its tests are ported to
+  `inference.WhisperTRT` (test_decode_tokens, test_no_speech_position,
+  test_pipelined_decode, test_wyoming_whisper_trt:171, test_decode_stream_sync).

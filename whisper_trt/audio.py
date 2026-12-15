@@ -104,22 +104,47 @@ def log_mel_spectrogram(
     samples = np.asarray(audio, dtype=np.float32)
     if samples.ndim != 1:
         raise ValueError(f"audio must be 1-D, got shape {samples.shape}")
-    if padding > 0:
-        samples = np.pad(samples, (0, padding))
     half = N_FFT // 2
-    if samples.shape[0] <= half:
+    voiced = samples.shape[0]
+    total = voiced + max(padding, 0)
+    if total <= half:
         # torch.stft's reflect padding needs more than N_FFT // 2 samples too.
-        raise ValueError(
-            f"audio needs more than {half} samples, got {samples.shape[0]}"
-        )
+        raise ValueError(f"audio needs more than {half} samples, got {total}")
 
-    centred = np.pad(samples, half, mode="reflect")
-    # Every frame but the last: whisper drops it (stft[..., :-1]) anyway.
-    frames = np.lib.stride_tricks.sliding_window_view(centred, N_FFT)[::HOP_LENGTH][:-1]
-    spectrum = np.fft.rfft(frames * _hann_window(), axis=-1)
+    # Whisper drops the STFT's last frame (stft[..., :-1]), leaving total // HOP.
+    n_frames = total // HOP_LENGTH
+    # Frame i reads padded samples [i*HOP - half, i*HOP + half). Once that
+    # window lies wholly in the zero padding its power is exactly 0, so only
+    # the frames that touch real audio are computed, from just the stretch of
+    # the window they read. A short utterance padded to 30 s then costs a
+    # fraction of the full STFT; the result matches it to within float32
+    # rounding (BLAS may split the narrower matmul differently).
+    n_active = n_frames
+    if padding > half:
+        n_active = min(n_frames, -(-(voiced + half) // HOP_LENGTH))
+    body = (n_active - 1) * HOP_LENGTH + half  # padded samples the frames read
+    if body <= total:
+        # The right-hand reflect padding is never read, so build the left
+        # reflection plus the (zero-extended) samples directly instead of
+        # padding the whole window twice.
+        centred = np.zeros(half + body, dtype=np.float32)
+        head = samples[: half + 1]
+        centred[half - head.shape[0] + 1 : half] = head[1:][::-1]
+        centred[half : half + min(voiced, body)] = samples[:body]
+    else:
+        centred = np.pad(np.pad(samples, (0, max(padding, 0))), half, mode="reflect")
+    frames = np.lib.stride_tricks.sliding_window_view(centred, N_FFT)[::HOP_LENGTH]
+    spectrum = np.fft.rfft(frames[:n_active] * _hann_window(), axis=-1)
     magnitudes = (spectrum.real**2 + spectrum.imag**2).astype(np.float32)
 
-    mel_spec = mel_filters(n_mels) @ magnitudes.T
-    log_spec = np.log10(np.maximum(mel_spec, 1e-10))
-    log_spec = np.maximum(log_spec, log_spec.max() - 8.0)
-    return ((log_spec + 4.0) / 4.0).astype(np.float32, copy=False)
+    log_spec = np.log10(np.maximum(mel_filters(n_mels) @ magnitudes.T, 1e-10))
+    top = log_spec.max()
+    out = np.empty((n_mels, n_frames), dtype=np.float32)
+    if n_active < n_frames:
+        # Every skipped column is log10(1e-10): one constant, so it is computed
+        # once rather than over the (mostly padding) 30 s window.
+        floor = np.log10(np.maximum(np.zeros(1, np.float32), 1e-10))
+        top = max(top, floor[0])
+        out[:, n_active:] = (np.maximum(floor, top - 8.0) + 4.0) / 4.0
+    out[:, :n_active] = (np.maximum(log_spec, top - 8.0) + 4.0) / 4.0
+    return out

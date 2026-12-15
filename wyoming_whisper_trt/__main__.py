@@ -6,7 +6,6 @@ Main entry point for the Whisper TRT server.
 This script initializes the Whisper TRT model, sets up the server, and handles client events.
 """
 
-# SDPA fix for Whisper 20240930 and newer per https://github.com/openai/whisper/discussions/2423
 import argparse
 import asyncio
 import logging
@@ -20,16 +19,14 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-import tensorrt
-import torch
-from whisper.model import disable_sdpa
 from wyoming.info import AsrModel, AsrProgram, Attribution, Info
 from wyoming.server import AsyncServer
 
 from whisper_trt import (
+    BuildSettings,
     WhisperTRT,
-    WhisperTRTBuilder,
     auto_workspace_mb,
+    device,
     find_cached_workspaces_mb,
     get_device_arch_tag,
     get_model_filename,
@@ -245,26 +242,18 @@ def _log_runtime_configuration(model_name: str, language: str) -> None:
     proves the process listens on a port cannot tell a working TensorRT engine
     from a degraded one, and nothing can be asserted that is not printed.
     """
-    try:
-        device_name = (
-            torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu"
-        )
-    except (RuntimeError, AssertionError):  # pragma: no cover - driver dependent
-        device_name = "unknown"
-
     logger.info(
         "whisper-trt runtime: model=%s compute_type=%s decoder=%s language=%s "
-        "device='%s' arch=%s tensorrt=%s (tag %s) torch=%s cuda=%s",
+        "device='%s' arch=%s tensorrt=%s (tag %s) cuda=%s",
         model_name,
-        WhisperTRTBuilder.get_compute_type(),
-        WhisperTRTBuilder.decoder_mode,
+        BuildSettings.get_compute_type(),
+        BuildSettings.decoder_mode,
         language,
-        device_name,
+        device.device_name(),
         get_device_arch_tag(),
-        tensorrt.__version__,
+        device.trt_version(),
         get_trt_version_tag(),
-        torch.__version__,
-        torch.version.cuda,
+        device.cuda_runtime_version(),
     )
 
 
@@ -275,8 +264,8 @@ def _apply_compute_type(compute_type: str) -> None:
     measurement on the target hardware can quantify, and says so up front when
     this environment cannot build an int8 engine at all.
     """
-    WhisperTRTBuilder.quant_mode = compute_type
-    WhisperTRTBuilder.fp16_mode = compute_type == "float16"
+    BuildSettings.quant_mode = compute_type
+    BuildSettings.fp16_mode = compute_type == "float16"
     if compute_type == "int8":
         if not int8_available():
             # Not fatal: an engine cached from an environment that *did* have
@@ -498,8 +487,8 @@ def _silence_unsupported_arch_warning() -> None:
 
 async def main() -> None:
     """Main entry point."""
-    # Before _parse_args: auto_workspace_mb reads mem_get_info below, and that
-    # initialises CUDA, which is what emits the warning.
+    # Process-wide and cheap: only an engine build imports torch now, but when
+    # one does, torch initialising CUDA is what emits the warning.
     _silence_unsupported_arch_warning()
     args = _parse_args()
     _validate_args(args)
@@ -528,13 +517,13 @@ async def main() -> None:
         )
         args.decoder_mode = "kv"
         args.prefill_engine = False
-    WhisperTRTBuilder.decoder_mode = args.decoder_mode
-    WhisperTRTBuilder.cuda_graphs = args.cuda_graphs
-    WhisperTRTBuilder.load_prefill_engine = args.prefill_engine
+    BuildSettings.decoder_mode = args.decoder_mode
+    BuildSettings.cuda_graphs = args.cuda_graphs
+    BuildSettings.load_prefill_engine = args.prefill_engine
     logger.debug(
         "Decoder mode set to '%s' (engines '%s', cuda_graphs=%s).",
         args.decoder_mode,
-        WhisperTRTBuilder.effective_decoder_mode(),
+        BuildSettings.effective_decoder_mode(),
         args.cuda_graphs,
     )
 
@@ -565,7 +554,7 @@ async def main() -> None:
         # inside the try because an unsupported model name raises from the
         # cached-engine lookup, and it must get the same startup error as a
         # failed load.
-        WhisperTRTBuilder.max_workspace_explicit = args.max_workspace_mb is not None
+        BuildSettings.max_workspace_explicit = args.max_workspace_mb is not None
         # Other cached budgets, tried in order if the chosen one is unusable.
         fallback_mb: list[int] = []
         if args.max_workspace_mb is None:
@@ -573,7 +562,7 @@ async def main() -> None:
             # depends on how much VRAM happens to be free right now, and a
             # different answer would rebuild an engine that already exists.
             cached = find_cached_workspaces_mb(
-                download_path, model_name, WhisperTRTBuilder.get_compute_type()
+                download_path, model_name, BuildSettings.get_compute_type()
             )
             if cached:
                 args.max_workspace_mb, *fallback_mb = cached
@@ -585,7 +574,7 @@ async def main() -> None:
                 logger.debug(
                     "Auto-selected TensorRT workspace: %d MiB.", args.max_workspace_mb
                 )
-        WhisperTRTBuilder.max_workspace_size = args.max_workspace_mb << 20
+        BuildSettings.max_workspace_size = args.max_workspace_mb << 20
         logger.debug("TensorRT max workspace set to %d MiB.", args.max_workspace_mb)
 
         # The built TRT engine checkpoint lives in the download dir. Its
@@ -597,7 +586,7 @@ async def main() -> None:
                 args.download_dir,
                 get_model_filename(
                     model_name,
-                    WhisperTRTBuilder.get_compute_type(),
+                    BuildSettings.get_compute_type(),
                     max_workspace_mb=workspace_mb,
                 ),
             )
@@ -668,6 +657,4 @@ def run() -> None:
 
 
 if __name__ == "__main__":
-    # SDPA fix for Whisper 20240930 and newer per https://github.com/openai/whisper/discussions/2423
-    with disable_sdpa():
-        run()
+    run()

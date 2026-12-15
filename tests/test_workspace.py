@@ -1,6 +1,6 @@
 """Unit tests for the automatic TensorRT workspace sizing.
 
-These exercise ``auto_workspace_mb`` with ``torch.cuda.mem_get_info`` mocked,
+These exercise ``auto_workspace_mb`` with ``device.mem_get_info`` mocked,
 so they run on CPU-only CI runners (no real GPU required).
 """
 
@@ -25,7 +25,7 @@ _MIB = 1 << 20
 def _free_vram(mb: int):
     """Patch mem_get_info to report ``mb`` MiB free (total is irrelevant)."""
     return patch(
-        "whisper_trt.model.torch.cuda.mem_get_info",
+        "whisper_trt.device.mem_get_info",
         return_value=(mb * _MIB, mb * _MIB),
     )
 
@@ -84,8 +84,8 @@ def test_all_large_variants_use_the_large_target(model: str) -> None:
 def test_falls_back_to_target_when_cuda_info_unavailable() -> None:
     # No CUDA device / not initialized: trust the model-size target, unclamped.
     with patch(
-        "whisper_trt.model.torch.cuda.mem_get_info",
-        side_effect=RuntimeError("no CUDA"),
+        "whisper_trt.device.mem_get_info",
+        return_value=None,
     ):
         assert auto_workspace_mb("large-v3") == _LARGE_WORKSPACE_MB
         assert auto_workspace_mb("base") == _DEFAULT_WORKSPACE_MB
@@ -104,19 +104,20 @@ class TestEffectiveWorkspace:
     def _restore_builder_state(self):
         # These set class attributes, so put them back or the next test in the
         # session inherits whatever the last one left behind.
-        from whisper_trt.model import WhisperTRTBuilder
+        from whisper_trt.settings import BuildSettings
 
-        size = WhisperTRTBuilder.max_workspace_size
-        explicit = WhisperTRTBuilder.max_workspace_explicit
+        size = BuildSettings.max_workspace_size
+        explicit = BuildSettings.max_workspace_explicit
         yield
-        WhisperTRTBuilder.max_workspace_size = size
-        WhisperTRTBuilder.max_workspace_explicit = explicit
+        BuildSettings.max_workspace_size = size
+        BuildSettings.max_workspace_explicit = explicit
 
     def _builder(self, size_mb: int, explicit: bool):
         from whisper_trt.model import WhisperTRTBuilder
+        from whisper_trt.settings import BuildSettings
 
-        WhisperTRTBuilder.max_workspace_size = size_mb * _MIB
-        WhisperTRTBuilder.max_workspace_explicit = explicit
+        BuildSettings.max_workspace_size = size_mb * _MIB
+        BuildSettings.max_workspace_explicit = explicit
         return WhisperTRTBuilder
 
     def test_auto_budget_shrinks_as_vram_fills(self) -> None:
@@ -149,8 +150,8 @@ class TestEffectiveWorkspace:
     def test_falls_back_to_the_budget_without_cuda_info(self) -> None:
         builder = self._builder(1024, explicit=False)
         with patch(
-            "whisper_trt.model.torch.cuda.mem_get_info",
-            side_effect=RuntimeError("no cuda"),
+            "whisper_trt.device.mem_get_info",
+            return_value=None,
         ):
             assert builder._effective_workspace() == 1024 * _MIB
 

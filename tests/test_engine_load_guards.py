@@ -13,13 +13,18 @@ Everything here mocks the TRT layer out, so these run on CPU-only CI runners.
 from collections.abc import Generator
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 
 from whisper_trt import EngineContextError, IncompatibleEngineError
-from whisper_trt.model import _load_engine_module, load_trt_model
+from whisper_trt.inference import load_trt_model
+from whisper_trt.model import _load_engine_module
+
+if TYPE_CHECKING:
+    from whisper_trt.runtime import Stream
 
 
 class _FakeTRTModule:
@@ -184,8 +189,8 @@ def _patch_builder(model: _FakeModel):
             raise AssertionError("build must not be called; the checkpoint exists")
 
     return (
-        patch.dict("whisper_trt.model.MODEL_BUILDERS", {"base.en": _FakeBuilder}),
-        patch("whisper_trt.model.os.path.exists", return_value=True),
+        patch("whisper_trt.inference._checkpoint_ops", return_value=_FakeBuilder),
+        patch("whisper_trt.inference.os.path.exists", return_value=True),
     )
 
 
@@ -220,3 +225,29 @@ def test_warm_up_success_returns_the_model() -> None:
 
     assert loaded is model
     assert model.transcribe_calls == 1
+
+
+def test_gpu_mel_import_failure_falls_back_to_cpu(tmp_path: Any) -> None:
+    """Missing NVRTC bindings must not stop the model from loading."""
+    from whisper_trt import inference
+
+    with patch.dict("sys.modules", {"whisper_trt.gpu_mel": None}):
+        assert (
+            inference._load_gpu_mel(
+                80, np.dtype(np.float16), cast("Stream", None), tmp_path
+            )
+            is None
+        )
+
+
+def test_gpu_mel_init_failure_falls_back_to_cpu(tmp_path: Any) -> None:
+    """A driver or compile error while building the kernels means the CPU mel."""
+    from whisper_trt import gpu_mel, inference
+
+    with patch.object(gpu_mel, "GpuMel", side_effect=RuntimeError("no device")):
+        assert (
+            inference._load_gpu_mel(
+                80, np.dtype(np.float16), cast("Stream", None), tmp_path
+            )
+            is None
+        )

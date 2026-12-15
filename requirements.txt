@@ -8,6 +8,9 @@ tensorrt~=11.5.0.63
 # cuda-python. torch already pulls it in today; pinned here because it is a
 # direct import and stays one once torch leaves the serving image.
 cuda-bindings~=13.5.0
+# NVRTC compiles the GPU log-mel kernels (whisper_trt/gpu_mel.py) once per GPU;
+# the cubin is then cached next to the engines. torch pulls it in today.
+nvidia-cuda-nvrtc~=13.2
 # TensorRT 11 removed weak typing: the FP16/INT8 builder flags are gone and
 # precision has to be expressed in the ONNX graph handed to the parser. ModelOpt
 # rewrites the graph for both — AutoCast casts an FP32 graph to FP16, and the
