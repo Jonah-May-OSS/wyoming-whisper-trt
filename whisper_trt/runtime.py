@@ -2,29 +2,20 @@
 
 Everything here talks to the GPU through ``cuda.bindings.runtime`` (cuda-python)
 and TensorRT's own Python bindings, so a server that only *runs* engines never
-has to import torch. It mirrors the torch runtime step for step:
+has to import torch.
 
 - :class:`EngineSet` deserializes every engine of a checkpoint and gives all of
   their execution contexts one shared scratch buffer, sized to the largest
   engine (the engines run one after another on one stream, so they never need
-  their activation memory at the same time). That is what torch2trt's
-  ``SharedDeviceMemory`` does today.
+  their activation memory at the same time).
 - :class:`AudioEncoder` turns a log-mel window into encoder features.
-- :class:`GraphDecoder` is :class:`whisper_trt._decoder.TextDecoderTRTKVGraph`
-  without torch: same static buffers, same bindings, same prime / begin /
-  issue / collect API, and the step engine replayed from a captured CUDA graph.
+- :class:`GraphDecoder` primes the KV cache and replays the captured step graph.
 
-The one structural difference from the torch decoder is where the position
-lives. The torch graph advances ``pos`` and scatters the new K/V into the
-cache with kernels (``index_copy_``, ``add_``) that read the position from
-device memory at replay time. Plain CUDA has no such kernels without compiling
-one, and a memcpy's addresses are fixed when it is captured. So the graph here
-holds only what never moves (the engine enqueue and the token feedback copy),
-and each step wraps it in two small copies whose addresses depend on the
-position: ``pos`` is set from a device-resident table of positions before the
-replay, and the new K/V row is scattered into the cache after it. Both are
-queued on the same stream without waiting, so up to two steps can still be in
-flight.
+A captured memcpy reuses the same addresses on every replay. The graph
+therefore contains only the engine enqueue and token feedback copy. Each step
+sets the position from a device table before replay and copies the resulting
+K/V row into its cache slot afterwards. All three operations share a stream,
+so two steps can be in flight without a host wait between them.
 """
 
 from __future__ import annotations
@@ -563,11 +554,7 @@ class PrefillResult:
 
 
 class GraphDecoder:
-    """KV-cached greedy decoder whose step engine replays from a CUDA graph.
-
-    See :class:`whisper_trt._decoder.TextDecoderTRTKVGraph` for the design; the
-    API and the semantics are the same, with host results as numpy arrays.
-    """
+    """KV-cached greedy decoder whose step engine replays from a CUDA graph."""
 
     def __init__(
         self,

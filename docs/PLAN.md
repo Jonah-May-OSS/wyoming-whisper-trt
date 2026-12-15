@@ -410,11 +410,15 @@ only the full wheel exists) and runs engines built with `VERSION_COMPATIBLE` +
   Summed p50 was 914.9 → 916.4 ms (+0.2%). For 25.8 s of synthesized speech it was
   420.6 → 421.2 ms, with 3.76 ms between tokens on both runtimes (86 steps, separate runs).
   Mean load was 4.09 → 1.13 s (full ran first, cache uncontrolled), RSS 632.8 → 277.5 MiB.
-- [ ] **T5 — Drop the torch runtime class** in `model.py`: port its tests to
+- [x] **T5 — Drop the torch runtime class** in `model.py`: port its tests to
   `inference.WhisperTRT` (test_decode_tokens, test_no_speech_position,
   test_pipelined_decode, test_wyoming_whisper_trt:171, test_decode_stream_sync), then
   delete the class; the builder keeps only what it needs. Check: full pytest passes and
   `grep -n "class WhisperTRT" whisper_trt/model.py` finds nothing.
+  Done. Removed the torch loader, encoder and graph decoder. The builder keeps its
+  public import, and the tests now exercise `inference.WhisperTRT` and `runtime.GraphDecoder`.
+  On glados-02, 378 passed including the four Wyoming GPU cases. One optional
+  faster-whisper test skipped. Ruff, ty and the class-name check passed.
 - [ ] **T6 — Faster engine builds**: load the Whisper checkpoint once per build
   instead of 5 times (~3.4 s of 24.9 s on base.en) and add a TensorRT timing cache
   stored next to the engine. Check: a base.en fp16 build on the pod is at least 3 s

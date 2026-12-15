@@ -1,94 +1,150 @@
-"""Pipelined token readback in the CUDA-graph decoder.
+"""Pipelined token readback and greedy stopping on the NumPy/CUDA runtime.
 
-No GPU: the step body is replaced by a script that writes the next token into
-the device-token buffer (a CPU tensor here), so issue()/collect() and the
-greedy loop run for real while the arithmetic is faked. What matters is that
-the loop keeps exactly the synchronous loop's tokens and stopping points even
-though it queues one step ahead.
+The fake CUDA copy operates on host allocations so the runtime's issue,
+collect, and event-slot logic runs without a GPU.
 """
 
-from typing import Any, cast
+from collections import deque
+from collections.abc import Sequence
+from ctypes import memmove
 
+import numpy as np
 import pytest
-import torch
-from torch import nn
 
-from whisper_trt._decoder import PrefillResult, TextDecoderTRTKVGraph
-from whisper_trt.model import DecodeRequest, WhisperTRT
+from whisper_trt import runtime
+from whisper_trt.inference import WhisperTRT
+from whisper_trt.runtime import (
+    DeviceBuffer,
+    Event,
+    GraphDecoder,
+    PinnedArray,
+    PrefillResult,
+    Stream,
+)
+from whisper_trt.text import Tokenizer
 
-# Real vocabularies put every marker at or above eot; _decode_tokens relies on it.
 EOT, SOT, LANG = 50, 51, 52
-VOCAB = 64
 
 
-class _Tok:
-    sot = SOT
-    eot = EOT
-    no_speech = 53
+class _Tokenizer(Tokenizer):
+    def __init__(self) -> None:
+        self.special_tokens = {"<|startoftranscript|>": SOT}
+        self.eot = EOT
 
-    @staticmethod
-    def decode(ids: list[int]) -> str:
-        return " ".join(str(i) for i in ids)
+    def decode(self, token_ids: list[int], **kwargs: object) -> str:
+        return " ".join(str(token) for token in token_ids)
 
 
-class _ScriptedDecoder(TextDecoderTRTKVGraph):
-    """Graph decoder whose step writes the next scripted token on 'device'."""
+class _HostBuffer(DeviceBuffer):
+    def __init__(self) -> None:
+        self.array = np.zeros((1, 1), dtype=np.int64)
+        self.shape = self.array.shape
+        self.dtype = self.array.dtype
+        self.nbytes = self.array.nbytes
+        self.ptr = self.array.ctypes.data
 
-    def __init__(self, first: int, script: list[int], capacity: int = 64) -> None:
-        nn.Module.__init__(self)
+    def upload(self, array: np.ndarray, stream: Stream) -> None:
+        self.array[:] = array
+
+    def zero(self, stream: Stream) -> None:
+        self.array.fill(0)
+
+
+class _HostSlot(PinnedArray):
+    def __init__(self) -> None:
+        self.array = np.zeros(1, dtype=np.int64)
+        self.ptr = self.array.ctypes.data
+
+
+class _ScriptedDecoder(GraphDecoder):
+    """Runs the real readback queue with scripted step outputs."""
+
+    def __init__(self, first: int, script: Sequence[int], capacity: int = 64) -> None:
         self.capacity = capacity
-        self._graph = None
-        self._ready = True
+        self.stream = Stream.__new__(Stream)
+        self.stream.handle = 1
         self._host_pos = 0
-        self._token = torch.zeros(1, 1, dtype=torch.int64)
-        self.engines = type("E", (), {"prefill": None})
+        self._pending = deque()
+        self._readback_next = 0
+        self._readback = [(_HostSlot(), Event()), (_HostSlot(), Event())]
+        self._scripted_token = _HostBuffer()
+        self._token = self._scripted_token
+        self._cache = _HostBuffer()
         self.first = first
-        self.script = list(script)
+        self.script = script
         self.steps_run = 0
 
-    def _step_body(self) -> None:
-        self._token.fill_(self.script[self.steps_run])
+    def _run_step(self, position: int) -> None:
+        self._scripted_token.array.fill(self.script[self.steps_run])
         self.steps_run += 1
 
-    def compute_cross_kv(self, xa: torch.Tensor) -> torch.Tensor:
-        return torch.zeros(1)
+    def _bind_step(self) -> None:
+        pass
 
-    def prefill_by_steps(self, prompt_ids: list[int], cross_kv: torch.Tensor) -> Any:
-        self._host_pos = len(prompt_ids)
-        self._reset_pending()
-        self._token.fill_(self.first)
-        logits = torch.zeros(1, 1, VOCAB)
+    def _ensure_graph(self) -> None:
+        pass
+
+    def _scatter(self, position: int, src: int, *, src_len: int, length: int) -> None:
+        pass
+
+    def compute_cross_kv(self, features: DeviceBuffer) -> DeviceBuffer:
+        return features
+
+    def prime(self, prompt_ids: Sequence[int]) -> PrefillResult:
+        self.begin_from(0, len(prompt_ids), self.first)
+        logits = np.zeros((1, 1, 64), dtype=np.float32)
         logits[0, 0, self.first] = 10.0
-        return PrefillResult(self.first, logits, logits, torch.zeros(1))
+        return PrefillResult(self.first, logits, logits)
 
 
-def _model(decoder: Any) -> WhisperTRT:
-    model = WhisperTRT.__new__(WhisperTRT)
-    nn.Module.__init__(model)
-    model.decoder = decoder
-    return model
+class _Model(WhisperTRT):
+    def __init__(self, decoder: GraphDecoder, max_len: int) -> None:
+        self.decoder = decoder
+        self.dims = {"n_text_ctx": max_len - 1}
+        self.tokenizer = _Tokenizer()
+
+    def _prepare_prompt_tokens(
+        self, max_len: int, initial_prompt: str | None
+    ) -> list[int]:
+        return [SOT, LANG]
+
+    def _encode(self, samples: np.ndarray) -> DeviceBuffer:
+        return _HostBuffer()
 
 
-def _request(max_len: int, stream: bool = False) -> DecodeRequest:
-    out = torch.zeros(1, max_len, dtype=torch.long)
-    out[0, 0], out[0, 1] = SOT, LANG
-    return DecodeRequest(
-        out_tokens=out,
-        cur_len=2,
-        prompt_len=2,
-        max_len=max_len,
-        audio_features=torch.zeros(1),
-        stream=stream,
-        no_speech_threshold=None,
+@pytest.fixture(autouse=True)
+def fake_cuda_readback(monkeypatch: pytest.MonkeyPatch) -> None:
+    def copy(dst: int, src: int, size: int, kind: object, stream: int) -> tuple[object]:
+        memmove(dst, src, size)
+        return (runtime._SUCCESS,)
+
+    monkeypatch.setattr(runtime.cudart, "cudaMemcpyAsync", copy)
+    monkeypatch.setattr(
+        runtime.cudart, "cudaEventCreateWithFlags", lambda flags: (runtime._SUCCESS, 1)
+    )
+    monkeypatch.setattr(
+        runtime.cudart, "cudaEventRecord", lambda event, stream: (runtime._SUCCESS,)
+    )
+    monkeypatch.setattr(
+        runtime.cudart, "cudaEventSynchronize", lambda event: (runtime._SUCCESS,)
     )
 
 
 def _run(
-    first: int, script: list[int], max_len: int = 32, capacity: int = 64, **kw: Any
+    first: int,
+    script: Sequence[int],
+    max_len: int = 32,
+    capacity: int = 64,
+    *,
+    stream: bool = False,
 ) -> tuple[str, list[str], _ScriptedDecoder]:
     decoder = _ScriptedDecoder(first, script, capacity)
-    text, chunks, _ = _model(decoder)._decode_sequence_kv_graph(
-        cast(Any, _Tok()), _request(max_len, **kw)
+    text, chunks = _Model(decoder, max_len)._decode(
+        np.zeros(1),
+        language="en",
+        stream=stream,
+        initial_prompt=None,
+        no_speech_threshold=None,
     )
     return text, chunks, decoder
 
@@ -134,7 +190,7 @@ class TestIssueCollect:
         decoder = _ScriptedDecoder(10, [11, 12, 13])
         decoder.issue()
         decoder.issue()
-        decoder.prefill_by_steps([SOT, LANG], torch.zeros(1))
+        decoder.prime([SOT, LANG])
         assert decoder.pending() == 0
         decoder.issue()
         assert decoder.collect() == 13

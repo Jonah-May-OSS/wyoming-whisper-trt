@@ -18,7 +18,8 @@ import wave
 from asyncio.subprocess import DEVNULL, PIPE, Process
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -29,6 +30,8 @@ from wyoming.error import Error
 from wyoming.event import Event, async_read_event, async_write_event
 from wyoming.info import Describe, Info
 
+from whisper_trt.inference import WhisperTRT
+from whisper_trt.text import get_tokenizer
 from wyoming_whisper_trt.handler import (
     TARGET_RATE,
     HandlerContext,
@@ -105,9 +108,9 @@ async def _connect_when_ready(
 
 async def _next_event_of(
     reader: asyncio.StreamReader,
-    is_type: Callable[[Any], bool],
+    is_type: Callable[[str], bool],
     timeout: float | None,
-) -> Any:
+) -> Event:
     """Read events until one matches the given Wyoming type predicate."""
     while True:
         event = await asyncio.wait_for(async_read_event(reader), timeout=timeout)
@@ -167,22 +170,17 @@ def test_rms_of_full_scale_square_wave_is_one() -> None:
 
 def test_is_no_speech_gate() -> None:
     """The no-speech gate fires only above threshold and stays off when disabled."""
-    pytest.importorskip("tensorrt")  # model.py needs TRT to import
-    from whisper_trt.model import WhisperTRT
+    tokenizer = get_tokenizer(multilingual=False)
+    no_speech = tokenizer.no_speech
+    high = np.zeros((1, 1, no_speech + 1), dtype=np.float32)
+    low = np.zeros_like(high)
+    high[0, 0, no_speech] = 20.0
+    low[0, 0, 0] = 20.0
 
-    class _Tok:
-        no_speech = 2
-
-    # Logits over a tiny vocab; index 2 is the <|nospeech|> token.
-    high = torch.tensor([[[0.0, 0.0, 10.0, 0.0]]])  # softmax ~0.9995 on no_speech
-    low = torch.tensor([[[10.0, 0.0, 0.0, 0.0]]])  # near-zero on no_speech
-
-    # _is_no_speech is a staticmethod that reads only ``tokenizer.no_speech``,
-    # and via getattr at that, so a stub stands in for the real Tokenizer.
     gate = WhisperTRT._is_no_speech
-    assert gate(_Tok(), high, 0.6) is True
-    assert gate(_Tok(), low, 0.6) is False
-    assert gate(_Tok(), high, None) is False  # disabled
+    assert gate(tokenizer, high, 0.6) is True
+    assert gate(tokenizer, low, 0.6) is False
+    assert gate(tokenizer, high, None) is False  # disabled
 
 
 @pytest.mark.asyncio
@@ -295,7 +293,7 @@ async def test_wyoming_whisper_trt(
         ), "Expected the simple deprecation warning in server logs"
 
 
-class _ExplodingModel:
+class _ExplodingModel(WhisperTRT):
     """A model in the state a GPU-OOM start-up leaves behind.
 
     ``TRTModule.context`` is ``None``, so the first tensor binding raises
@@ -303,7 +301,17 @@ class _ExplodingModel:
     ``RuntimeError`` family the handler used to catch.
     """
 
-    def transcribe(self, *args: Any, **kwargs: Any) -> dict[str, str]:
+    def __init__(self) -> None:
+        pass
+
+    def transcribe(
+        self,
+        audio: str | np.ndarray,
+        language: str = "auto",
+        stream: bool = False,
+        initial_prompt: str | None = None,
+        no_speech_threshold: float | None = None,
+    ) -> dict[str, str]:
         raise AttributeError("'NoneType' object has no attribute 'set_tensor_address'")
 
 
@@ -314,10 +322,10 @@ class _CapturingHandler(WhisperTrtEventHandler):
     so the writer is never touched.
     """
 
-    def __init__(self, model: Any) -> None:
+    def __init__(self, model: WhisperTRT) -> None:
         super().__init__(
             asyncio.StreamReader(),
-            cast(Any, None),
+            cast(asyncio.StreamWriter, Mock(spec=asyncio.StreamWriter)),
             HandlerContext(
                 wyoming_info=Info(),
                 model=model,

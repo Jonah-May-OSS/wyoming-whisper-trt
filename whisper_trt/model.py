@@ -19,11 +19,7 @@
 # FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 # DEALINGS IN THE SOFTWARE.
 
-"""TensorRT-backed Whisper model and model-builder utilities."""
-
-# This module orchestrates the encoder plus the three decoder engines, their
-# builders, and the loader; the decode modules themselves live in _decoder.py.
-# It runs a little over the default line cap as a cohesive unit.
+"""Build TensorRT Whisper checkpoints for the torch-free inference runtime."""
 
 import gc
 import importlib.resources
@@ -39,19 +35,17 @@ if sys.platform != "win32":  # Windows cannot unlink an open file anyway.
     import fcntl
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, cast
 
 import numpy as np
 import tensorrt
 import torch
 import whisper.audio
-import whisper.tokenizer
 from torch import nn
 from whisper import load_model
 from whisper.model import LayerNorm, ModelDimensions, Tensor, disable_sdpa
-from whisper.tokenizer import TO_LANGUAGE_CODE, Tokenizer
 
 import torch2trt
 
@@ -59,16 +53,12 @@ from . import device
 from .__version__ import __version__
 from ._decoder import (
     CrossKVProjector,
-    DecoderEngines,
-    DecodeRequest,
     FusedGraphDecoderStep,
     FusedPrefillDecoder,
-    TextDecoderTRTKVGraph,
 )
 from .cache import get_cache_dir
-from .ckpt import Checkpoint, CheckpointFormatError, write_checkpoint
+from .ckpt import write_checkpoint
 from .device import get_device_arch_tag
-from .errors import EngineContextError, IncompatibleEngineError
 from .settings import (
     _BUILD_MEMORY_RESERVE_MB,
     _ENGINE_SCHEMA,
@@ -79,146 +69,6 @@ from .settings import (
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
-
-
-def _trt_module_class() -> type[Any]:
-    """Return the torch2trt TRTModule class with runtime validation."""
-    module_cls = getattr(torch2trt, "TRTModule", None)
-    if module_cls is None:
-        raise RuntimeError("torch2trt.TRTModule is unavailable")
-    return module_cls
-
-
-def _new_trt_module(device_memory: Any = None) -> Any:
-    """Create a new torch2trt TRTModule instance with runtime validation.
-
-    ``device_memory`` is an optional ``SharedDeviceMemory`` pool the module's
-    execution context should draw its scratch from; ``None`` keeps torch2trt's
-    default of a private pool per context.
-
-    The keyword is omitted entirely when there is no pool: a torch2trt predating
-    ``SharedDeviceMemory`` has no such parameter, and passing it would raise
-    TypeError on exactly the path that is supposed to degrade quietly.
-    """
-    module_cls = _trt_module_class()
-    if device_memory is None:
-        return _instantiate_type(module_cls)
-    return _instantiate_type(module_cls, device_memory=device_memory)
-
-
-def _instantiate_type(class_type: type[Any], **kwargs: Any) -> Any:
-    """Instantiate a type object while preserving explicit typing."""
-    return class_type(**kwargs)
-
-
-def _new_shared_device_memory() -> Any:
-    """Return a fresh shared engine scratch pool, or None if unsupported.
-
-    Each TensorRT execution context otherwise reserves a private device-memory
-    pool sized for its engine's worst-case layer scratch. A Whisper checkpoint
-    is up to four engines (encoder plus a three-engine KV decoder) that only
-    ever run one at a time, so private pools reserve that scratch four times
-    over. Sharing one pool sized to the largest engine gives the same execution
-    with a fraction of the resident scratch.
-
-    Returns None when running against a torch2trt without ``SharedDeviceMemory``
-    so the engines simply keep their private pools rather than failing to load.
-    """
-    pool_cls = getattr(torch2trt, "SharedDeviceMemory", None)
-    if pool_cls is None:
-        logger.debug(
-            "torch2trt has no SharedDeviceMemory; engines will each reserve a "
-            "private device-memory pool."
-        )
-        return None
-    # Instantiated through the typed helper, as with TRTModule above: a class
-    # resolved by getattr is untyped, and calling it directly is what pylint
-    # flags as not-callable.
-    return _instantiate_type(pool_cls)
-
-
-class SupportsNoSpeech(Protocol):
-    """What ``WhisperTRT._is_no_speech`` actually needs of a tokenizer.
-
-    The real caller passes a whisper ``Tokenizer``, but the method reads one
-    attribute and reads it through ``getattr`` with a default, precisely so a
-    tokenizer without the token still works. Annotating the parameter as
-    ``Tokenizer`` claimed more than the body requires, and left test doubles --
-    which are the whole reason the lookup is defensive -- looking like errors.
-    """
-
-    @property
-    def no_speech(self) -> int: ...
-
-
-def _engine_state(ck: Checkpoint, name: str, plan: memoryview) -> dict[str, Any]:
-    """Build the ``TRTModule.state_dict()`` shape torch2trt loads from."""
-    info = ck.engines[name]
-    state: dict[str, Any] = {
-        "engine": plan,
-        "input_names": list(info.input_names),
-        "output_names": list(info.output_names),
-    }
-    # torch2trt tests for the key, not for None, so absent must stay absent.
-    if info.input_flattener is not None:
-        state["input_flattener"] = info.input_flattener
-    if info.output_flattener is not None:
-        state["output_flattener"] = info.output_flattener
-    return state
-
-
-def _load_engine_module(
-    ck: Checkpoint, name: str, what: str, device_memory: Any = None
-) -> Any:
-    """Deserialize one TRT engine out of a checkpoint into a TRTModule.
-
-    The plan is read through a read-only mmap of just that engine's bytes in
-    the checkpoint, and unmapped as soon as ``deserialize_cuda_engine`` has
-    consumed it. Each plan is GB-scale for the large family and
-    ``deserialize_cuda_engine`` makes its own copy, so mapping one engine at a
-    time keeps at most one serialized plan resident, and only as page cache
-    the kernel can drop, never as a private heap copy.
-
-    ``TRTModule._load_from_state_dict`` leaves ``engine`` as ``None`` when
-    ``deserialize_cuda_engine`` fails, which otherwise only surfaces later as
-    an opaque ``AttributeError`` on ``NoneType``. Convert it here into an
-    actionable error the loader can respond to by rebuilding.
-
-    ``context`` fails the same silent way and is checked here too. TensorRT's
-    Python bindings return ``None`` from ``create_execution_context()`` rather
-    than raising, and ``_load_from_state_dict`` stores that ``None`` as-is, so a
-    module whose engine deserialized perfectly can still be dead on arrival.
-    That is not hypothetical: a server started next to other GPU workloads with
-    13 MB of VRAM free, TensorRT logged ``initializeExecutionContext ...
-    OutOfMemory``, the load reported success, the process served traffic, and
-    every single transcription for the next five days died in torch2trt with
-    ``AttributeError: 'NoneType' object has no attribute 'set_tensor_address'``.
-    """
-    module = _new_trt_module(device_memory=device_memory).cuda()
-    with ck.engine_bytes(name) as plan:
-        state = _engine_state(ck, name, plan)
-        try:
-            module.load_state_dict(state)
-        finally:
-            # The mmap cannot close while a view of it is still referenced.
-            state.clear()
-            del state
-    _reclaim_memory()
-    if getattr(module, "engine", None) is None:
-        raise IncompatibleEngineError(
-            f"Failed to deserialize the '{what}' TensorRT engine on this device "
-            f"({get_device_arch_tag()}); the cached plan is incompatible or corrupt "
-            "and must be rebuilt. See the TensorRT log above for the exact cause."
-        )
-    if getattr(module, "context", None) is None:
-        raise EngineContextError(
-            f"Deserialized the '{what}' TensorRT engine but could not create an "
-            "execution context for it, which normally means the GPU is out of "
-            "memory. The plan itself is valid, so rebuilding will not help; free "
-            "VRAM on this device and start again. See the TensorRT log above for "
-            "the exact cause."
-        )
-    return module
 
 
 def _invoke_converter(
@@ -544,14 +394,6 @@ def _encoder_int8_calib_dataset(
     return dataset
 
 
-@dataclass
-class WhisperTRTConfig:
-    """Optional runtime configuration for the WhisperTRT model."""
-
-    tokenizer: Tokenizer | None = None
-    verbose: bool = False
-
-
 class _AudioEncoderEngine(nn.Module):
     """Torch module form of the Whisper audio encoder used for TRT conversion."""
 
@@ -581,428 +423,7 @@ class _AudioEncoderEngine(nn.Module):
         return "Audio encoder conversion module"
 
 
-class AudioEncoderTRT(nn.Module):
-    """Whisper audio encoder that runs through a TensorRT engine."""
-
-    def __init__(self, engine: Any, positional_embedding: torch.Tensor) -> None:
-        super().__init__()
-        self.engine = engine
-        self.register_buffer("positional_embedding", positional_embedding)
-
-    @torch.no_grad()
-    def forward(self, x: Tensor) -> Tensor:
-        """Encode mel frames into Whisper audio features."""
-        n_audio_ctx = int(x.shape[2] // 2)
-        positional_embedding = cast(torch.Tensor, self.positional_embedding)
-        pos_embed = positional_embedding[-n_audio_ctx:, :]
-        return self.engine(x, pos_embed)
-
-    def summary(self) -> str:
-        """Return a short human-readable component summary."""
-        return "TensorRT audio encoder wrapper"
-
-
-class WhisperTRT(nn.Module):
-    """Whisper model optimized for TensorRT inference."""
-
-    def __init__(
-        self,
-        dims: ModelDimensions,
-        encoder: AudioEncoderTRT,
-        decoder: TextDecoderTRTKVGraph,
-        config: WhisperTRTConfig | None = None,
-    ) -> None:
-        super().__init__()
-        runtime_config = config or WhisperTRTConfig()
-        self.dims = dims
-        self.encoder = encoder
-        self.decoder = decoder
-        self.tokenizer = runtime_config.tokenizer
-        self.verbose = runtime_config.verbose
-        self.stream = torch.cuda.Stream()
-
-    def embed_audio(self, mel: Tensor) -> Tensor:
-        """Embed mel spectrogram features with the TRT encoder."""
-        return self.encoder(mel)
-
-    def forward(self, *args: Any, **kwargs: Any) -> Any:
-        """Unused. Use transcribe() (or embed_audio()) instead."""
-        raise NotImplementedError("WhisperTRT has no forward(); use transcribe().")
-
-    def _normalize_audio_input(self, audio: str | np.ndarray) -> np.ndarray:
-        """Load path-like audio input or normalize ndarray audio input."""
-        if isinstance(audio, str):
-            return whisper.audio.load_audio(audio)
-
-        audio_array = np.asarray(audio)
-        if not np.issubdtype(audio_array.dtype, np.floating):
-            return audio_array.astype(np.float32) / 32768.0
-        return audio_array
-
-    def _get_tokenizer(self) -> Tokenizer:
-        """Return the configured tokenizer or fail with a clear error."""
-        if self.tokenizer is None:
-            raise RuntimeError("Tokenizer must be configured before transcription")
-        return self.tokenizer
-
-    def _configure_tokenizer(self, tokenizer: Tokenizer, language: str) -> None:
-        """Apply language and task settings to tokenizer before decoding."""
-        if language.lower() != "auto":
-            code = language.lower()
-            if code in TO_LANGUAGE_CODE:
-                code = TO_LANGUAGE_CODE[code]
-            tokenizer.language = code
-            logger.debug("Tokenizer language set to: %s", code)
-        else:
-            tokenizer.language = None
-            logger.debug("Tokenizer set to auto language detection.")
-
-        if hasattr(tokenizer, "task"):
-            tokenizer.task = "transcribe"
-        elif hasattr(tokenizer, "set_task"):
-            tokenizer.set_task("transcribe")
-
-    def _build_prefix_tokens(self, tokenizer: Tokenizer) -> list[int]:
-        """Build special tokenizer prefix tokens for language/task/timestamps."""
-        prefix_tokens: list[int] = []
-        if tokenizer.language is not None:
-            prefix_tokens.extend(
-                tokenizer.encode(f"<|{tokenizer.language}|>", allowed_special="all")
-            )
-
-        if hasattr(tokenizer, "task") and tokenizer.task == "transcribe":
-            prefix_tokens.extend(
-                tokenizer.encode("<|transcribe|>", allowed_special="all")
-            )
-
-        prefix_tokens.extend(
-            tokenizer.encode("<|notimestamps|>", allowed_special="all")
-        )
-        return prefix_tokens
-
-    def _prepare_prompt_tokens(
-        self,
-        tokenizer: Tokenizer,
-        audio_features: Tensor,
-        max_len: int,
-        initial_prompt: str | None,
-    ) -> tuple[torch.Tensor, int, int]:
-        """Create and seed the decoder token buffer for autoregressive decode."""
-        out_tokens = torch.empty(
-            (1, max_len), dtype=torch.long, device=audio_features.device
-        )
-        out_tokens.fill_(getattr(tokenizer, "pad", 0))
-
-        cur_len = 0
-        out_tokens[0, cur_len] = tokenizer.sot
-        cur_len += 1
-
-        for token in self._build_prefix_tokens(tokenizer):
-            out_tokens[0, cur_len] = token
-            cur_len += 1
-
-        if initial_prompt:
-            prompt_ids = tokenizer.encode(initial_prompt)
-            # Cap the prompt to at most half the remaining buffer so there is
-            # always room to decode, and keep the most recent tokens (Whisper's
-            # convention). Without this an over-long prompt overflows out_tokens
-            # and raises an opaque index error.
-            max_prompt = max(0, (max_len - cur_len) // 2)
-            if len(prompt_ids) > max_prompt:
-                prompt_ids = prompt_ids[-max_prompt:] if max_prompt else []
-            if prompt_ids:
-                out_tokens[0, cur_len : cur_len + len(prompt_ids)] = torch.tensor(
-                    prompt_ids,
-                    device=audio_features.device,
-                )
-                cur_len += len(prompt_ids)
-
-        return out_tokens, cur_len, cur_len
-
-    def _decode_sequence(
-        self,
-        tokenizer: Tokenizer,
-        request: DecodeRequest,
-    ) -> tuple[str, list[str], float]:
-        """Decode one request with the KV-cached decoder."""
-        return self._decode_sequence_kv_graph(tokenizer, request)
-
-    def _decode_sequence_kv_graph(
-        self,
-        tokenizer: Tokenizer,
-        request: DecodeRequest,
-    ) -> tuple[str, list[str], float]:
-        """Autoregressively decode by replaying a captured CUDA graph.
-
-        The prompt is prefilled by one engine call and generation stops on
-        the first ``eot``. Each step is one graph replay against fixed buffers
-        (or, with CUDA graphs off, one plain enqueue against the same
-        buffers), and the predicted token is fed back on the device rather
-        than through the host.
-        """
-        chunks: list[str] = []
-        decode_start = time.perf_counter()
-        decoder = self.decoder
-
-        cross_kv = decoder.compute_cross_kv(request.audio_features)
-        prompt_ids = request.out_tokens[0, : request.prompt_len].tolist()
-        # One pass (or one step per prompt token) yields the first token and
-        # the logits at sot, where the no-speech check reads.
-        primed = decoder.prime(prompt_ids, cross_kv)
-        if self._is_no_speech(
-            tokenizer, primed.sot_logits, request.no_speech_threshold
-        ):
-            return "", [], time.perf_counter() - decode_start
-        next_token_id = primed.next_token
-
-        # Pipelined: the step that predicts the next token is queued before
-        # the host reads the current one, so the GPU never idles while Python
-        # does the per-token bookkeeping. The token after an eot is computed
-        # and discarded (one ~0.7 ms step the GPU runs after the reply is
-        # already on its way); the tokens kept are exactly the synchronous
-        # loop's, since each step still feeds on the device-side argmax.
-        last_token_id = -1
-        while request.cur_len < request.max_len:
-            last_token_id = next_token_id
-            if (
-                last_token_id != tokenizer.eot
-                and decoder.pending() == 0
-                and request.cur_len + 1 < request.max_len
-                and decoder.can_step()
-            ):
-                decoder.issue()
-            request.out_tokens[0, request.cur_len] = last_token_id
-            request.cur_len += 1
-
-            if request.stream:
-                interim = request.out_tokens[:, request.prompt_len : request.cur_len]
-                chunks.append(self._decode_tokens(tokenizer, interim))
-
-            if last_token_id == tokenizer.eot or request.cur_len >= request.max_len:
-                break
-            if decoder.pending() == 0:
-                # Nothing was issued because the cache is full. Capacity is
-                # n_text_ctx, the same ceiling the dynamic decoder's engine
-                # has, so this is unreachable in practice.
-                logger.warning("KV cache capacity reached; stopping decode early.")
-                break
-
-            # Look one step ahead before waiting on this one.
-            if request.cur_len + 1 < request.max_len and decoder.can_step():
-                decoder.issue()
-            next_token_id = decoder.collect()
-
-        end_index = request.cur_len
-        if last_token_id == tokenizer.eot:
-            end_index = request.cur_len - 1
-
-        final_text = self._decode_tokens(
-            tokenizer, request.out_tokens[:, request.prompt_len : end_index]
-        )
-        return final_text, chunks, time.perf_counter() - decode_start
-
-    def _audio_to_mel(self, audio_array: np.ndarray) -> tuple[Tensor, float]:
-        """Convert normalized audio samples to a mel spectrogram tensor."""
-        load_start = time.perf_counter()
-        # Compute the mel on the GPU directly: avoids the CPU STFT plus a
-        # full-spectrogram host->device copy (only the raw audio crosses).
-        # Pass n_mels explicitly: large-v3 / large-v3-turbo use 128-mel
-        # features (dims.n_mels) and the encoder engine is built for that;
-        # omitting it defaults to 80 and feeds those engines the wrong shape.
-        mel = whisper.audio.log_mel_spectrogram(
-            audio_array,
-            self.dims.n_mels,
-            padding=whisper.audio.N_SAMPLES,
-            device="cuda",
-        )[None, ...]
-        if mel.shape[2] > whisper.audio.N_FRAMES:
-            mel = mel[:, :, : whisper.audio.N_FRAMES]
-        return mel, time.perf_counter() - load_start
-
-    def _decode_mel(
-        self,
-        mel: Tensor,
-        language: str,
-        stream: bool,
-        initial_prompt: str | None,
-        no_speech_threshold: float | None = None,
-    ) -> tuple[str, list[str], float]:
-        """Decode a mel tensor into final text and optional transcript chunks."""
-        max_len = self.dims.n_text_ctx + 1
-        # ``mel`` was produced on the caller's stream. Entering a stream context
-        # does not synchronise, so without this wait the encoder can start on
-        # self.stream while the mel's kernels are still in flight and read the
-        # buffer a kernel short of complete. It decodes to a silence token --
-        # measured at 126/2400 transcriptions of clean speech coming back as
-        # '.', '[ Silence ]' or '[no audio]' across tiny/base/small, and 0/2400
-        # with this wait in place.
-        producer = torch.cuda.current_stream()
-        with torch.cuda.stream(self.stream):
-            self.stream.wait_stream(producer)
-            # The mel was allocated against ``producer``; tell the allocator it
-            # is live on self.stream too, or it can be handed out again while
-            # the encoder is still reading it.
-            mel.record_stream(self.stream)
-            audio_features = self.embed_audio(mel)
-            tokenizer = self._get_tokenizer()
-            self._configure_tokenizer(tokenizer, language)
-            out_tokens, cur_len, prompt_len = self._prepare_prompt_tokens(
-                tokenizer,
-                audio_features,
-                max_len,
-                initial_prompt,
-            )
-            request = DecodeRequest(
-                out_tokens=out_tokens,
-                cur_len=cur_len,
-                prompt_len=prompt_len,
-                max_len=max_len,
-                audio_features=audio_features,
-                stream=stream,
-                no_speech_threshold=no_speech_threshold,
-            )
-            return self._decode_sequence(tokenizer, request)
-
-    @torch.no_grad()
-    def transcribe(
-        self,
-        audio: str | np.ndarray,
-        language: str = "auto",
-        stream: bool = False,
-        initial_prompt: str | None = None,
-        no_speech_threshold: float | None = None,
-    ) -> dict[str, Any]:
-        """Transcribe audio with optional chunk emissions and an initial prompt.
-
-        When ``no_speech_threshold`` is set, a window the model judges to be
-        non-speech (``<|nospeech|>`` probability at or above the threshold)
-        returns empty text instead of a hallucinated transcript.
-
-        Args:
-            audio: Path to an audio file or numpy array containing audio data.
-            language: Language code for transcription (e.g., "en", "es") or
-                "auto" for automatic language detection. Defaults to "auto".
-            stream: If True, return intermediate transcription chunks in addition
-                to the final text. Defaults to False.
-            initial_prompt: Optional text to provide as context for the first
-                transcription window, which can improve accuracy. Defaults to None.
-            no_speech_threshold: Probability threshold (0.0-1.0) for suppressing
-                non-speech segments. Windows with ``<|nospeech|>`` probability at
-                or above this value return empty text. None disables this feature.
-                Defaults to None.
-
-        Returns:
-            A dictionary containing the transcription result with a "text" key
-            holding the final transcript. If stream=True, also includes a "chunks"
-            key with a list of intermediate transcription segments.
-        """
-        start_time = time.perf_counter()
-        audio_array = self._normalize_audio_input(audio)
-        mel, load_time = self._audio_to_mel(audio_array)
-        final_text, chunks, decode_time = self._decode_mel(
-            mel,
-            language,
-            stream,
-            initial_prompt,
-            no_speech_threshold,
-        )
-
-        self.stream.synchronize()
-        total_time = time.perf_counter() - start_time
-        if self.verbose:
-            logger.info(
-                "Load & mel: %.1f ms, Decode: %.1f ms, Total: %.1f ms",
-                load_time * 1000,
-                decode_time * 1000,
-                total_time * 1000,
-            )
-
-        # Note: intentionally no torch.cuda.empty_cache() here. Releasing the
-        # allocator's cached blocks every request just forces the next request
-        # to re-acquire them from the driver — it adds latency without lowering
-        # steady-state VRAM, since the cached blocks are reused anyway.
-
-        result: dict[str, Any] = {"text": final_text}
-        if stream:
-            result["chunks"] = chunks
-        return result
-
-    @torch.no_grad()
-    def get_supported_languages(self) -> list[str]:
-        """Return supported language codes, falling back to English-only."""
-        tokenizer = self._get_tokenizer()
-        if hasattr(tokenizer, "all_language_codes"):
-            return list(tokenizer.all_language_codes)
-        return ["en"]
-
-    @staticmethod
-    def _no_speech_enabled(
-        tokenizer: SupportsNoSpeech, threshold: float | None
-    ) -> bool:
-        """Whether the no-speech check will run (so its logits are worth computing)."""
-        return (
-            threshold is not None and getattr(tokenizer, "no_speech", None) is not None
-        )
-
-    @staticmethod
-    def _is_no_speech(
-        tokenizer: SupportsNoSpeech,
-        sot_logits: Tensor | None,
-        threshold: float | None,
-    ) -> bool:
-        """Whether the audio is silence/non-speech per the ``<|nospeech|>`` token.
-
-        Whisper emits a dedicated ``<|nospeech|>`` token whose probability
-        estimates how likely the window contains no speech. Greedy decoding
-        never selects it (a real token always outscores it), so on silence the
-        model instead hallucinates plausible-looking text ("www.mooji.org",
-        "Thank you for watching", ...). Gating on this probability -- as
-        upstream ``whisper.transcribe`` does -- suppresses those phantom
-        transcripts.
-
-        ``sot_logits`` must be the logits *at* ``<|startoftranscript|>`` (the
-        prediction of the token after it), shaped ``[1, n, n_vocab]`` with that
-        position last. That is where upstream reads it (``logits[:,
-        sot_index]``) and where the model was trained to put the signal: at the
-        last prompt token the same probability sits near 1e-4 even on pure
-        silence, so the check never fires.
-
-        Returns ``False`` when the check is disabled (``threshold is None``),
-        the tokenizer lacks the token, or there are no logits.
-        """
-        if sot_logits is None or not WhisperTRT._no_speech_enabled(
-            tokenizer, threshold
-        ):
-            return False
-        no_speech_id = tokenizer.no_speech
-        probs = torch.softmax(sot_logits[0, -1, :].float(), dim=-1)
-        return float(probs[no_speech_id].item()) >= cast(float, threshold)
-
-    @staticmethod
-    def _decode_tokens(tokenizer: Tokenizer, tokens: torch.Tensor) -> str:
-        """Decode generated tokens to text, dropping Whisper's markers.
-
-        Filtered by id rather than by spelling. whisper's ``Tokenizer.decode``
-        keeps every id where ``t < self.timestamp_begin`` and drops the rest,
-        and ``timestamp_begin`` sits *above* every special marker -- so the only
-        thing it removes is timestamps, and ``<|startoftranscript|>``, the
-        language tag, the task tag and ``<|nospeech|>`` all survive it and land
-        in the transcript as literal text. Replacing three spellings, as this
-        did, leaves the other hundred-odd: every language tag, and the sot
-        marker itself. `medium` returned
-
-            <|startoftranscript|><|en|> Turn on the living room lamp.
-
-        ``eot`` is the lowest special id in both the multilingual and the
-        English-only vocabulary, so everything below it is transcript and
-        everything at or above it is a marker. Taking the tokenizer as an
-        argument rather than re-fetching it: every caller already has one.
-        """
-        ids = tokens.flatten().tolist()
-        return tokenizer.decode([t for t in ids if t < tokenizer.eot]).strip()
-
-
-class WhisperTRTBuilder(BuildSettings):
+class EngineBuilder(BuildSettings):
     """Factory for building TensorRT-backed Whisper checkpoints.
 
     The build options live on ``BuildSettings`` (torch-free, shared with the
@@ -1011,7 +432,6 @@ class WhisperTRTBuilder(BuildSettings):
     """
 
     model: str
-    _tokenizer: Tokenizer | None = None
     _dims: ModelDimensions | None = None
 
     @classmethod
@@ -1359,202 +779,72 @@ class WhisperTRTBuilder(BuildSettings):
         finally:
             Path(tmp_path).unlink(missing_ok=True)
 
-    @classmethod
-    def get_tokenizer(cls) -> Tokenizer:
-        """Return tokenizer associated with this model family."""
-        if cls._tokenizer is None:
-            model_inst = load_model(cls.model)
-            cls._tokenizer = whisper.tokenizer.get_tokenizer(
-                model_inst.is_multilingual,
-                num_languages=model_inst.num_languages,
-                language=None,
-                task="transcribe",
-            )
-        return cls._tokenizer
 
-    @classmethod
-    def _load_audio_encoder(
-        cls,
-        ck: Checkpoint,
-        device_memory: Any = None,
-    ) -> AudioEncoderTRT:
-        """Construct AudioEncoderTRT from a serialized checkpoint."""
-        audio_encoder_engine = _load_engine_module(
-            ck, "audio_encoder", "audio_encoder", device_memory
-        )
-        return AudioEncoderTRT(
-            audio_encoder_engine,
-            torch.from_numpy(ck.array(_POS_EMBED_ARRAY)),
-        )
-
-    @classmethod
-    def _load_text_decoder(
-        cls,
-        ck: Checkpoint,
-        dims: ModelDimensions,
-        device_memory: Any = None,
-    ) -> TextDecoderTRTKVGraph:
-        """Construct the runtime text decoder from a "kv_graph" checkpoint."""
-        mode = ck.meta.get("decoder_mode")
-        if mode != "kv_graph":
-            # Older "kv" (dynamic-shape step) and "simple" (full-recompute)
-            # checkpoints carry engines no runtime decoder reads any more.
-            # Their cache filenames (kv5, simple1) are no longer generated, so
-            # this only fires for an explicit path.
-            raise RuntimeError(
-                f"Checkpoint decoder_mode {mode!r} is no longer supported; "
-                "delete the file and let it rebuild."
-            )
-        cross_kv_engine = _load_engine_module(ck, "cross_kv", "cross_kv", device_memory)
-        prefill_engine = None
-        if cls.load_prefill_engine:
-            prefill_engine = _load_engine_module(
-                ck, "prefill", "prefill", device_memory
-            )
-        graph_step_engine = _load_engine_module(
-            ck, "decoder_step_graph", "decoder_step_graph", device_memory
-        )
-        return TextDecoderTRTKVGraph(
-            DecoderEngines(
-                cross_kv=cross_kv_engine,
-                prefill=prefill_engine,
-                step=graph_step_engine,
-            ),
-            dims,
-            use_graph=cls.cuda_graphs,
-        )
-
-    @classmethod
-    @torch.no_grad()
-    def load(cls, trt_model_path: str) -> WhisperTRT:
-        """Load a TensorRT checkpoint from disk into a ready-to-run model."""
-        # A checkpoint is an untrusted file on disk, which is why it is a zip of
-        # raw plans, .npy arrays and a JSON manifest rather than a pickle:
-        # reading one can execute nothing. Engines are mapped one at a time
-        # straight out of the file (see _load_engine_module), so nothing but
-        # the manifest and the small embedding is ever read into the heap.
-        try:
-            ck = Checkpoint(trt_model_path)
-        except CheckpointFormatError as err:
-            # A truncated or foreign file is as dead as a plan for another GPU:
-            # route it to load_trt_model's discard-and-rebuild path. OSError
-            # (permissions, a missing mount) is deliberately not caught -- the
-            # file may be fine, so it must not be deleted.
-            raise IncompatibleEngineError(
-                f"Unreadable TRT checkpoint at {trt_model_path}: {err}"
-            ) from err
-        with ck:
-            try:
-                dims = ModelDimensions(**ck.meta["dims"])
-            except (KeyError, TypeError) as err:
-                raise IncompatibleEngineError(
-                    f"Unreadable TRT checkpoint at {trt_model_path}: {err!r}"
-                ) from err
-            # One scratch pool for every engine in this checkpoint. The pool is
-            # referenced by each TRTModule, so it stays alive as long as the
-            # contexts that point into it — it must not outlive them or be
-            # dropped first. Engines run strictly one at a time here (encode,
-            # then the decode loop), which is the condition sharing requires.
-            device_memory = _new_shared_device_memory()
-            try:
-                encoder = cls._load_audio_encoder(ck, device_memory)
-                decoder = cls._load_text_decoder(ck, dims, device_memory)
-            except (CheckpointFormatError, KeyError) as err:
-                # A missing engine or a corrupt (CRC-failing) plan.
-                raise IncompatibleEngineError(
-                    f"Unreadable TRT checkpoint at {trt_model_path}: {err!r}"
-                ) from err
-        _reclaim_memory()
-        if device_memory is not None:
-            logger.debug(
-                "Engine scratch: %.1f MiB shared across all engines.",
-                device_memory.nbytes / (1 << 20),
-            )
-
-        whisper_trt = WhisperTRT(
-            dims,
-            encoder,
-            decoder,
-            WhisperTRTConfig(tokenizer=cls.get_tokenizer(), verbose=cls.verbose),
-        )
-        return whisper_trt.cuda().eval()
+# Preserve the public builder import for existing callers.
+WhisperTRTBuilder = EngineBuilder
 
 
-class EnBuilder(WhisperTRTBuilder):
-    """Builder for English-only Whisper model variants."""
-
-    @classmethod
-    def get_tokenizer(cls) -> Tokenizer:
-        """Return the tokenizer configured for English transcription."""
-        return whisper.tokenizer.get_tokenizer(
-            multilingual=False,
-            num_languages=99,
-            language="en",
-            task="transcribe",
-        )
-
-
-class TinyEnBuilder(EnBuilder):
+class TinyEnBuilder(EngineBuilder):
     """Builder for the tiny English-only Whisper TRT model."""
 
     model: str = "tiny.en"
 
 
-class BaseEnBuilder(EnBuilder):
+class BaseEnBuilder(EngineBuilder):
     """Builder for the base English-only Whisper TRT model."""
 
     model: str = "base.en"
 
 
-class SmallEnBuilder(EnBuilder):
+class SmallEnBuilder(EngineBuilder):
     """Builder for the small English-only Whisper TRT model."""
 
     model: str = "small.en"
 
 
-class TinyBuilder(WhisperTRTBuilder):
+class TinyBuilder(EngineBuilder):
     """Builder for the tiny multilingual Whisper TRT model."""
 
     model: str = "tiny"
 
 
-class BaseBuilder(WhisperTRTBuilder):
+class BaseBuilder(EngineBuilder):
     """Builder for the base multilingual Whisper TRT model."""
 
     model: str = "base"
 
 
-class SmallBuilder(WhisperTRTBuilder):
+class SmallBuilder(EngineBuilder):
     """Builder for the small multilingual Whisper TRT model."""
 
     model: str = "small"
 
 
-class MediumBuilder(WhisperTRTBuilder):
+class MediumBuilder(EngineBuilder):
     """Builder for the medium multilingual Whisper TRT model."""
 
     model: str = "medium"
 
 
-class LargeBuilder(WhisperTRTBuilder):
+class LargeBuilder(EngineBuilder):
     """Builder for the large multilingual Whisper TRT model."""
 
     model: str = "large"
 
 
-class LargeV2Builder(WhisperTRTBuilder):
+class LargeV2Builder(EngineBuilder):
     """Builder for the large-v2 multilingual Whisper TRT model."""
 
     model: str = "large-v2"
 
 
-class LargeV3Builder(WhisperTRTBuilder):
+class LargeV3Builder(EngineBuilder):
     """Builder for the large-v3 multilingual Whisper TRT model."""
 
     model: str = "large-v3"
 
 
-class LargeV3TurboBuilder(WhisperTRTBuilder):
+class LargeV3TurboBuilder(EngineBuilder):
     """Builder for the large-v3-turbo multilingual Whisper TRT model."""
 
     model: str = "large-v3-turbo"
