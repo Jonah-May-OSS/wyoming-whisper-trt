@@ -499,6 +499,9 @@ async def main() -> None:
     # Normalize model name
     model_name = normalize_model_name(args.model)
 
+    # ModelOpt can initialize CUDA during the INT8 availability check.
+    device.configure_blocking_sync()
+
     # Set compute-type
     _apply_compute_type(args.compute_type)
 
