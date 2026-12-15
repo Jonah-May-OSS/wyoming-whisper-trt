@@ -21,7 +21,7 @@ freed is room for a larger model, which matters most on unified-memory Jetson.
 - Jetson/iGPU getting the *lean* runtime (JetPack ships its own TensorRT; see
   Phase 6, which only makes it torch-free if JetPack allows it).
 
-**Status:** Phase 4 of 6 — plan awaiting approval (Phase 3 T1 done; T2–T3 run after Phase 5, decided 2026-12-15)
+**Status:** Phase 4 of 6 — in progress, plan approved 2026-12-15 (Phase 3 T1 done; T2–T3 run after Phase 5)
 
 ### Baseline and measured potential (lab k3s pod, 12 GB sm89 GPU, TRT 11.5.0.63, base.en kv_graph fp16, 2026-12-14)
 
@@ -401,6 +401,10 @@ only the full wheel exists) and runs engines built with `VERSION_COMPATIBLE` +
   stored next to the engine. Check: a base.en fp16 build on the pod is at least 3 s
   faster cold and faster again on a rebuild, with peak RSS no higher; parity unchanged.
   Decide on a torch-free (Rust) builder only after this.
+- [ ] **T7 — Blocking GPU waits**: set `cudaDeviceScheduleBlockingSync` before the
+  CUDA context is created so syncs sleep instead of spinning (Phase 3 T1 found CPU at
+  ~100% of wall while transcribing, all spin-wait). Check: on the pod, CPU ms per
+  transcribe drops well below wall time, and p50 latency stays within 1 ms of before.
 
 ### Close recap
 
