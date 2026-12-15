@@ -39,7 +39,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-import tensorrt as trt
 
 from .ckpt import Checkpoint
 from .errors import EngineContextError, IncompatibleEngineError
@@ -49,6 +48,9 @@ logger = logging.getLogger(__name__)
 # cuda-bindings ships its modules compiled, with no type stubs, so a static
 # import gives the type checker nothing to check against anyway.
 cudart: Any = importlib.import_module("cuda.bindings.runtime")
+# The TensorRT wheel's stubs vary by build and the CI type-check sees a stub
+# with none of these members, so it is typed Any the same way.
+trt: Any = importlib.import_module("tensorrt")
 
 _SUCCESS = cudart.cudaError_t.cudaSuccess
 _H2D = cudart.cudaMemcpyKind.cudaMemcpyHostToDevice
