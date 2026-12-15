@@ -602,7 +602,16 @@ class GraphDecoder:
         self._bind_step()
 
         token_dtype = self._token.dtype
-        self._readback = [(PinnedArray((1,), token_dtype), Event()) for _ in range(2)]
+        # One pair at a time into self._readback, so close() reaches every
+        # pair made before a failure.
+        for _ in range(2):
+            host = PinnedArray((1,), token_dtype)
+            try:
+                event = Event()
+            except BaseException:
+                host.free()
+                raise
+            self._readback.append((host, event))
         self._sot = PinnedArray((1, 1, self.n_vocab), self._logits.dtype)
 
         if self.prefill_engine is not None:

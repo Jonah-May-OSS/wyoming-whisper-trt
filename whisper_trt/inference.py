@@ -250,22 +250,24 @@ class WhisperTRT:
             gpu_mel = _load_gpu_mel(
                 int(dims["n_mels"]), encoder.mel_dtype, stream, Path(path).parent
             )
-            tokenizer = _tokenizer_for(n_vocab, english_only=english_only)
+            # Inside the try too: until __init__ registers the finalizer,
+            # nothing else frees these parts.
+            model = cls(
+                dims,
+                engines=engines,
+                stream=stream,
+                encoder=encoder,
+                decoder=decoder,
+                tokenizer=_tokenizer_for(n_vocab, english_only=english_only),
+                gpu_mel=gpu_mel,
+                verbose=BuildSettings.verbose,
+            )
         except BaseException:
             _release(decoder, encoder, gpu_mel, engines, stream=stream)
             raise
         # Mapping the plans leaves freed arenas behind on the host heap.
         device.trim_host_heap()
-        return cls(
-            dims,
-            engines=engines,
-            stream=stream,
-            encoder=encoder,
-            decoder=decoder,
-            tokenizer=tokenizer,
-            gpu_mel=gpu_mel,
-            verbose=BuildSettings.verbose,
-        )
+        return model
 
     def close(self) -> None:
         """Free the decoder, encoder, engines and stream (idempotent)."""
