@@ -3,108 +3,57 @@
 Upstream Whisper takes the probability from the logits *at*
 ``<|startoftranscript|>``. Read at the last prompt token instead it sits near
 1e-4 even on pure silence, so the gate never fired and base.en returned
-"www.mooji.org" for every empty window. These tests pin which logits each
-decode path hands to the gate, using stub decoders (no GPU needed).
+"www.mooji.org" for every empty window. These tests pin which logits inference
+hands to the gate, using a stub decoder (no GPU needed).
 """
 
-from typing import Any, cast
+from dataclasses import dataclass
+from functools import cached_property
 
+import numpy as np
 import pytest
-import torch
 
-pytest.importorskip("tensorrt")  # model.py needs TRT to import
+from whisper_trt.inference import WhisperTRT
+from whisper_trt.text import Tokenizer, get_tokenizer
 
-from torch import nn
-
-from whisper_trt._decoder import DecodeRequest, PrefillResult
-from whisper_trt.model import WhisperTRT
-
-SOT, NO_SPEECH, EOT, LANG = 5, 2, 1, 6
-WORD = 0  # below eot, so it is transcript text
-VOCAB = 8
+_TOKENIZER = get_tokenizer(multilingual=True, language="en", task="transcribe")
+_PROMPT = [*_TOKENIZER.sot_sequence, _TOKENIZER.no_timestamps]
+(_WORD,) = _TOKENIZER.encoding.encode("A")
 
 
-class _Tok:
-    sot = SOT
-    no_speech = NO_SPEECH
-    eot = EOT
-
-    @staticmethod
-    def decode(ids: list[int]) -> str:
-        return " ".join(str(i) for i in ids)
-
-
-def _logits(peak: int) -> torch.Tensor:
-    out = torch.zeros(1, 1, VOCAB)
-    out[0, 0, peak] = 10.0
+def _logits(peak: int) -> np.ndarray:
+    out = np.zeros((1, 1, _TOKENIZER.encoding.n_vocab), dtype=np.float32)
+    out[0, 0, peak] = 20.0
     return out
 
 
-SILENT = _logits(NO_SPEECH)  # softmax ~1.0 on <|nospeech|>
-SPEECH = _logits(EOT)  # ~0 on <|nospeech|>; greedy picks eot
-FIRST_WORD = _logits(WORD)  # ~0 on <|nospeech|>; greedy picks a real token
+_SILENT = _logits(_TOKENIZER.no_speech)
+_SPEECH = _logits(_TOKENIZER.eot)
+_FIRST_WORD = _logits(_WORD)
 
 
-def _request(threshold: float | None) -> DecodeRequest:
-    out = torch.zeros(1, 8, dtype=torch.long)
-    out[0, 0], out[0, 1] = SOT, LANG
-    return DecodeRequest(
-        out_tokens=out,
-        cur_len=2,
-        prompt_len=2,
-        max_len=8,
-        audio_features=torch.zeros(1),
-        stream=False,
-        no_speech_threshold=threshold,
-    )
+@dataclass
+class _Primed:
+    next_token: int
+    logits: np.ndarray
+    sot_logits: np.ndarray
 
 
-def _model(decoder: Any) -> WhisperTRT:
-    model = WhisperTRT.__new__(WhisperTRT)
-    nn.Module.__init__(model)
-    model.decoder = decoder
-    return model
+class _FakeGraph:
+    """Prefill exposes separate logits at the SOT and final prompt positions."""
 
-
-class _FakeKV:
-    """Prefill returns ``sot_logits`` at row 0 and ``last`` at the end."""
-
-    def __init__(self, sot_logits: torch.Tensor, last: torch.Tensor) -> None:
+    def __init__(self, sot_logits: np.ndarray, last: np.ndarray) -> None:
         self.sot_logits, self.last = sot_logits, last
-        self.prefills: list[list[int]] = []
-        self.steps = 0
-
-    def compute_cross_kv(self, xa: torch.Tensor) -> torch.Tensor:
-        return torch.zeros(1)
-
-    def prefill(self, ids: list[int], cross_kv: torch.Tensor) -> PrefillResult:
-        self.prefills.append(list(ids))
-        next_token = int(self.last.argmax(dim=-1)[0, -1].item())
-        return PrefillResult(next_token, self.last, self.sot_logits, torch.zeros(1))
-
-    def step(
-        self, token: int, pos: int, self_kv: torch.Tensor, cross_kv: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        self.steps += 1
-        return SPEECH, self_kv  # greedy picks eot, so decoding ends here
-
-
-class _FakeGraph(_FakeKV):
-    """CUDA-graph decoder: ``prime`` prefills and readies the step graph.
-
-    Every issued step predicts eot, so a prompt whose last logits pick
-    ``WORD`` decodes to the text "0" -- nonempty unless the gate stops it.
-    """
-
-    def __init__(self, sot_logits: torch.Tensor, last: torch.Tensor) -> None:
-        super().__init__(sot_logits, last)
-        self.primed = 0
+        self.prompts: list[list[int]] = []
         self.issued = 0
         self.in_flight = 0
 
-    def prime(self, ids: list[int], cross_kv: torch.Tensor) -> PrefillResult:
-        self.primed += 1
-        return self.prefill(ids, cross_kv)
+    def compute_cross_kv(self, features: object) -> None:
+        pass
+
+    def prime(self, ids: list[int]) -> _Primed:
+        self.prompts.append(list(ids))
+        return _Primed(int(self.last.argmax()), self.last, self.sot_logits)
 
     def pending(self) -> int:
         return self.in_flight
@@ -118,54 +67,78 @@ class _FakeGraph(_FakeKV):
 
     def collect(self) -> int:
         self.in_flight -= 1
-        return EOT
+        return _TOKENIZER.eot
+
+
+@pytest.fixture
+def model(monkeypatch: pytest.MonkeyPatch) -> WhisperTRT:
+    model = WhisperTRT.__new__(WhisperTRT)
+    model.dims = {"n_text_ctx": 7}
+    model.tokenizer = _TOKENIZER
+    monkeypatch.setattr(model, "_encode", lambda samples: None)
+    return model
+
+
+def _decode(
+    model: WhisperTRT,
+    decoder: _FakeGraph,
+    threshold: float | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> str:
+    monkeypatch.setattr(model, "decoder", decoder, raising=False)
+    text, _ = model._decode(np.zeros(1), "en", False, None, threshold)
+    return text
 
 
 class TestGraph:
-    def test_silence_at_sot_is_suppressed(self) -> None:
-        decoder = _FakeGraph(SILENT, FIRST_WORD)
-        text, _, _ = _model(decoder)._decode_sequence_kv_graph(
-            cast(Any, _Tok()), _request(0.6)
-        )
-        assert text == ""
+    def test_silence_at_sot_is_suppressed(
+        self, model: WhisperTRT, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        decoder = _FakeGraph(_SILENT, _FIRST_WORD)
+        assert _decode(model, decoder, 0.6, monkeypatch) == ""
         assert decoder.issued == 0
-        assert decoder.prefills == [[SOT, LANG]]
-        assert decoder.primed == 1
+        assert decoder.prompts == [_PROMPT]
 
-    def test_disabled_gate_decodes_silence(self) -> None:
-        decoder = _FakeGraph(SILENT, FIRST_WORD)
-        text, _, _ = _model(decoder)._decode_sequence_kv_graph(
-            cast(Any, _Tok()), _request(None)
-        )
-        assert text == str(WORD)
+    def test_disabled_gate_decodes_silence(
+        self, model: WhisperTRT, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        decoder = _FakeGraph(_SILENT, _FIRST_WORD)
+        assert _decode(model, decoder, None, monkeypatch) == "A"
         assert decoder.issued > 0
 
-    def test_speech_at_sot_decodes(self) -> None:
-        decoder = _FakeGraph(SPEECH, FIRST_WORD)
-        text, _, _ = _model(decoder)._decode_sequence_kv_graph(
-            cast(Any, _Tok()), _request(0.6)
-        )
-        assert text == str(WORD)
+    def test_speech_at_sot_decodes(
+        self, model: WhisperTRT, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        decoder = _FakeGraph(_SPEECH, _FIRST_WORD)
+        assert _decode(model, decoder, 0.6, monkeypatch) == "A"
         assert decoder.issued > 0
 
-    def test_speech_at_sot_prefills_the_whole_prompt_once(self) -> None:
-        decoder = _FakeGraph(SPEECH, SPEECH)
-        _model(decoder)._decode_sequence_kv_graph(cast(Any, _Tok()), _request(0.6))
-        assert decoder.prefills == [[SOT, LANG]]
-        assert decoder.primed == 1
+    def test_speech_at_sot_prefills_the_whole_prompt_once(
+        self, model: WhisperTRT, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        decoder = _FakeGraph(_SPEECH, _SPEECH)
+        _decode(model, decoder, 0.6, monkeypatch)
+        assert decoder.prompts == [_PROMPT]
 
-    def test_disabled_check_costs_no_extra_prefill(self) -> None:
-        decoder = _FakeGraph(SILENT, SPEECH)
-        _model(decoder)._decode_sequence_kv_graph(cast(Any, _Tok()), _request(None))
-        assert decoder.prefills == [[SOT, LANG]]
+    def test_disabled_check_costs_no_extra_prefill(
+        self, model: WhisperTRT, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        decoder = _FakeGraph(_SILENT, _SPEECH)
+        _decode(model, decoder, None, monkeypatch)
+        assert decoder.prompts == [_PROMPT]
 
 
 class TestGate:
     def test_missing_logits_or_token_disable_it(self) -> None:
-        class _NoToken:
-            pass
+        class _NoSpeechTokenizer(Tokenizer):
+            @cached_property
+            def no_speech(self) -> int:
+                raise AttributeError("no_speech")
 
-        assert WhisperTRT._is_no_speech(_Tok(), None, 0.6) is False
-        assert WhisperTRT._is_no_speech(_NoToken(), SILENT, 0.6) is False  # ty: ignore[invalid-argument-type]
-        assert WhisperTRT._no_speech_enabled(_Tok(), 0.6) is True
-        assert WhisperTRT._no_speech_enabled(_Tok(), None) is False
+        no_speech_tokenizer = _NoSpeechTokenizer(
+            _TOKENIZER.encoding, _TOKENIZER.num_languages
+        )
+        assert WhisperTRT._is_no_speech(_TOKENIZER, None, 0.6) is False
+        assert WhisperTRT._is_no_speech(no_speech_tokenizer, _SILENT, 0.6) is False
+        assert WhisperTRT._no_speech_enabled(_TOKENIZER, 0.6) is True
+        assert WhisperTRT._no_speech_enabled(_TOKENIZER, None) is False

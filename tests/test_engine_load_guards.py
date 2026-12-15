@@ -1,28 +1,17 @@
-"""Unit tests for the start-up guards around dead TensorRT modules.
-
-A ``TRTModule`` can come back from ``load_state_dict`` looking loaded while
-being unusable: TensorRT's Python bindings return ``None`` instead of raising,
-both from ``deserialize_cuda_engine`` and from ``create_execution_context``, and
-torch2trt stores whichever ``None`` it got. The failure then surfaces only at
-the first inference, as an ``AttributeError`` on ``NoneType`` deep inside
-torch2trt.
-
-Everything here mocks the TRT layer out, so these run on CPU-only CI runners.
-"""
+"""Start-up and cleanup guards for the torch-free TensorRT runtime."""
 
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Self
 from unittest.mock import patch
 
 import numpy as np
 import pytest
 
-from whisper_trt import EngineContextError, IncompatibleEngineError
+from whisper_trt import EngineContextError, IncompatibleEngineError, runtime
+from whisper_trt.ckpt import Checkpoint, EngineInfo
 from whisper_trt.inference import load_trt_model
-from whisper_trt.model import _load_engine_module
 from whisper_trt.runtime import Stream
 
 
@@ -33,139 +22,112 @@ def _idle_stream() -> Stream:
     return stream
 
 
-class _FakeTRTModule:
-    """Stand-in for torch2trt's ``TRTModule`` with controllable load results."""
-
-    def __init__(self, engine: Any, context: Any) -> None:
-        self.engine = engine
-        self.context = context
-
-    def cuda(self) -> "_FakeTRTModule":
-        return self
-
-    def load_state_dict(self, state_dict: Any) -> None:
-        """Accept the plan and keep whatever engine/context were configured."""
-
-
-def _patch_module(engine: Any, context: Any):
-    """Make ``_load_engine_module`` build a module with this engine/context."""
-    return patch(
-        "whisper_trt.model._new_trt_module",
-        return_value=_FakeTRTModule(engine, context),
-    )
-
-
-class _FakeCheckpoint:
-    """Stand-in for ``whisper_trt.ckpt.Checkpoint`` holding one engine."""
+class _PlanCheckpoint(Checkpoint):
+    """One plan with explicit tracking of the mapping's lifetime."""
 
     def __init__(self) -> None:
+        self.meta = {}
         self.engines = {
-            "prefill": SimpleNamespace(
-                input_names=("x",),
-                output_names=("y",),
-                input_flattener=None,
-                output_flattener=None,
-            )
+            "prefill": EngineInfo("prefill", "plan", 17, ("x",), ("y",), None, None)
         }
         self.mapped = False
-        self.view: memoryview | None = None
 
     @contextmanager
     def engine_bytes(self, name: str) -> Generator[memoryview, None, None]:
-        _ = self.engines[name]  # an unknown name is a KeyError, as in the real one
-        self.view = memoryview(b"a serialized plan")
+        assert name == "prefill"
         self.mapped = True
         try:
-            yield self.view
+            with memoryview(b"a serialized plan") as view:
+                yield view
         finally:
             self.mapped = False
 
 
-def _checkpoint() -> Any:
-    return _FakeCheckpoint()
+@pytest.fixture
+def _native_load(monkeypatch: pytest.MonkeyPatch) -> _PlanCheckpoint:
+    checkpoint = _PlanCheckpoint()
+    monkeypatch.setattr(runtime, "TRT_IS_LEAN", False)
+    return checkpoint
 
 
-@pytest.fixture(autouse=True)
-def _no_gpu_side_effects():
-    """Neutralize the helpers that would otherwise reach for a real device."""
-    with (
-        patch("whisper_trt.model._reclaim_memory"),
-        patch("whisper_trt.model.get_device_arch_tag", return_value="sm89"),
-    ):
-        yield
-
-
-def test_missing_engine_is_an_incompatible_engine_error() -> None:
+def test_missing_engine_is_an_incompatible_engine_error(
+    _native_load: _PlanCheckpoint,
+) -> None:
     """A plan that will not deserialize should still ask for a rebuild."""
     with (
-        _patch_module(engine=None, context=object()),
-        pytest.raises(IncompatibleEngineError),
+        patch.object(runtime, "trt") as trt,
+        pytest.raises(IncompatibleEngineError, match=r"prefill.*rebuilt"),
     ):
-        _load_engine_module(_checkpoint(), "prefill", "prefill")
+        trt.Runtime.return_value.deserialize_cuda_engine.return_value = None
+        runtime.EngineSet.load(_native_load, ["prefill"])
+    assert not _native_load.mapped
 
 
-def test_missing_context_is_an_engine_context_error() -> None:
-    """A valid plan with no execution context is an OOM, not a bad cache."""
+def test_missing_context_is_an_engine_context_error(
+    _native_load: _PlanCheckpoint,
+) -> None:
+    """A valid plan with no execution context reports an allocation failure."""
     with (
-        _patch_module(engine=object(), context=None),
-        pytest.raises(EngineContextError) as excinfo,
+        patch.object(runtime, "trt") as trt,
+        patch.object(runtime, "DeviceBuffer") as device_buffer,
+        pytest.raises(EngineContextError, match=r"prefill.*out of memory"),
     ):
-        _load_engine_module(_checkpoint(), "prefill", "prefill")
-
-    # Naming the engine is the whole point: three of them are loaded in a row
-    # and the traceback used to point at none of them.
-    assert "prefill" in str(excinfo.value)
-    assert "out of" in str(excinfo.value).lower()
-
-
-def test_missing_context_does_not_trigger_a_rebuild() -> None:
-    """``load_trt_model`` rebuilds on IncompatibleEngineError and must not here.
-
-    Rebuilding needs more VRAM than loading, so responding to an OOM by
-    deleting a working multi-GB checkpoint and building it again would turn a
-    recoverable failure into a destructive one.
-    """
-    assert not issubclass(EngineContextError, IncompatibleEngineError)
+        engine = trt.Runtime.return_value.deserialize_cuda_engine.return_value
+        engine.device_memory_size_v2 = 128
+        engine.create_runtime_config = None
+        engine.create_execution_context.return_value = None
+        runtime.EngineSet.load(_native_load, ["prefill"])
+    device_buffer.return_value.free.assert_called_once()
 
 
-def test_live_module_is_returned() -> None:
-    engine, context = object(), object()
-    with _patch_module(engine=engine, context=context):
-        module = _load_engine_module(_checkpoint(), "prefill", "prefill")
+def test_live_engine_is_returned_after_the_plan_is_unmapped(
+    _native_load: _PlanCheckpoint,
+) -> None:
+    checkpoint = _native_load
+    with (
+        patch.object(runtime, "trt") as trt,
+        patch.object(runtime, "DeviceBuffer") as device_buffer,
+    ):
+        deserialize = trt.Runtime.return_value.deserialize_cuda_engine
+        engine = deserialize.return_value
+        engine.device_memory_size_v2 = 128
+        engine.create_runtime_config = None
+        engine.num_io_tensors = 2
+        engine.get_tensor_name.side_effect = ("x", "y")
+        context = engine.create_execution_context.return_value
 
-    assert module.engine is engine
-    assert module.context is context
+        def deserialize_plan(plan: memoryview) -> object:
+            assert checkpoint.mapped
+            assert bytes(plan) == b"a serialized plan"
+            return engine
 
-
-def test_engine_is_unmapped_after_deserialization() -> None:
-    """The serialized plan must not stay mapped once TensorRT has copied it."""
-    checkpoint = _checkpoint()
-    with _patch_module(engine=object(), context=object()):
-        _load_engine_module(checkpoint, "prefill", "prefill")
+        deserialize.side_effect = deserialize_plan
+        loaded = runtime.EngineSet.load(checkpoint, ["prefill"])
 
     assert not checkpoint.mapped
+    assert loaded["prefill"].engine is engine
+    assert loaded["prefill"].context is context
+    assert loaded["prefill"].input_names == ["x"]
+    assert loaded["prefill"].output_names == ["y"]
+    context.set_device_memory_v2.assert_called_once_with(
+        device_buffer.return_value.ptr, 128
+    )
 
 
-def test_state_dict_matches_what_torch2trt_reads() -> None:
-    """Names become lists, and an absent flattener stays an absent key."""
-    seen: dict[str, Any] = {}
-
-    class _Recording(_FakeTRTModule):
-        def load_state_dict(self, state_dict: Any) -> None:
-            seen.update(state_dict)
-
-    checkpoint = _checkpoint()
-    with patch(
-        "whisper_trt.model._new_trt_module",
-        return_value=_Recording(object(), object()),
+def test_missing_context_does_not_trigger_a_rebuild(tmp_path: Path) -> None:
+    checkpoint = tmp_path / "model.wtrt"
+    checkpoint.write_bytes(b"usable plan")
+    with (
+        patch("whisper_trt.inference._checkpoint_ops") as checkpoint_ops,
+        pytest.raises(EngineContextError, match="out of memory"),
     ):
-        _load_engine_module(checkpoint, "prefill", "prefill")
+        ops = checkpoint_ops.return_value
+        ops.load.side_effect = EngineContextError("out of memory")
+        load_trt_model("base.en", path=str(checkpoint), build=True, repair=True)
 
-    assert bytes(seen["engine"]) == b"a serialized plan"
-    assert seen["input_names"] == ["x"]
-    assert seen["output_names"] == ["y"]
-    assert "input_flattener" not in seen
-    assert "output_flattener" not in seen
+    ops.load.assert_called_once_with(str(checkpoint))
+    ops.build.assert_not_called()
+    assert checkpoint.read_bytes() == b"usable plan"
 
 
 class _FakeModel:
@@ -403,8 +365,6 @@ def test_a_failed_decoder_setup_frees_what_it_allocated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An Event failing mid-readback must not strand the buffers made before it."""
-    from whisper_trt import runtime
-
     made: list[_Alloc] = []
     log: list[str] = []
 
