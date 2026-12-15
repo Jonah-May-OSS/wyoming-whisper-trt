@@ -304,6 +304,15 @@ def _params(*args: tuple[Any, type[np.generic]]) -> tuple[np.ndarray, list[np.nd
     return np.array([v.ctypes.data for v in values], dtype=np.uint64), values
 
 
+def _finish_kernel(out_dtype: np.dtype) -> bytes:
+    """Name the finishing kernel that writes ``out_dtype`` (fp32 or fp16 engines)."""
+    if out_dtype == np.float32:
+        return b"mel_finish_f32"
+    if out_dtype == np.float16:
+        return b"mel_finish_f16"
+    raise GpuMelError(f"no GPU mel kernel writes {out_dtype}")
+
+
 class GpuMel:
     """Computes whisper's 30 s log-mel window on the GPU into a device buffer."""
 
@@ -317,12 +326,7 @@ class GpuMel:
     ) -> None:
         self.n_mels = n_mels
         self.out_dtype = np.dtype(out_dtype)
-        if self.out_dtype == np.float32:
-            finish_name = b"mel_finish_f32"
-        elif self.out_dtype == np.float16:
-            finish_name = b"mel_finish_f16"
-        else:
-            raise GpuMelError(f"no GPU mel kernel writes {self.out_dtype}")
+        finish_name = _finish_kernel(self.out_dtype)  # refuse before touching the GPU
         self.stream = stream
         self._cu_stream = driver.CUstream(stream.handle)
         major, minor = _compute_capability()

@@ -109,6 +109,8 @@ def test_wrong_output_buffer_is_rejected(tmp_path) -> None:
         stream.destroy()
 
 
-def test_unsupported_dtype_is_refused_before_touching_the_gpu() -> None:
+def test_finish_kernel_matches_the_engine_dtype() -> None:
+    assert gpu_mel._finish_kernel(np.dtype(np.float32)) == b"mel_finish_f32"
+    assert gpu_mel._finish_kernel(np.dtype(np.float16)) == b"mel_finish_f16"
     with pytest.raises(gpu_mel.GpuMelError, match="int8"):
-        gpu_mel.GpuMel(80, np.int8, stream=None)  # type: ignore[arg-type]
+        gpu_mel._finish_kernel(np.dtype(np.int8))

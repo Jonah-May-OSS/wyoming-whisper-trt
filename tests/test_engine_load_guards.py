@@ -12,8 +12,9 @@ Everything here mocks the TRT layer out, so these run on CPU-only CI runners.
 
 from collections.abc import Generator
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 from unittest.mock import patch
 
 import numpy as np
@@ -22,6 +23,14 @@ import pytest
 from whisper_trt import EngineContextError, IncompatibleEngineError
 from whisper_trt.inference import load_trt_model
 from whisper_trt.model import _load_engine_module
+from whisper_trt.runtime import Stream
+
+
+class _IdleStream(Stream):
+    """A Stream that never reaches CUDA, for paths that only pass it along."""
+
+    def __init__(self) -> None:
+        self.handle = 0
 
 
 class _FakeTRTModule:
@@ -224,23 +233,23 @@ def test_warm_up_success_returns_the_model() -> None:
     assert model.transcribe_calls == 1
 
 
-def test_gpu_mel_import_failure_falls_back_to_cpu(tmp_path: Any) -> None:
+def test_gpu_mel_import_failure_falls_back_to_cpu(tmp_path: Path) -> None:
     """Missing NVRTC bindings must not stop the model from loading."""
     from whisper_trt import inference
 
     with patch.dict("sys.modules", {"whisper_trt.gpu_mel": None}):
         assert (
-            inference._load_gpu_mel(80, np.dtype(np.float16), cast(Any, None), tmp_path)
+            inference._load_gpu_mel(80, np.dtype(np.float16), _IdleStream(), tmp_path)
             is None
         )
 
 
-def test_gpu_mel_init_failure_falls_back_to_cpu(tmp_path: Any) -> None:
+def test_gpu_mel_init_failure_falls_back_to_cpu(tmp_path: Path) -> None:
     """A driver or compile error while building the kernels means the CPU mel."""
     from whisper_trt import gpu_mel, inference
 
     with patch.object(gpu_mel, "GpuMel", side_effect=RuntimeError("no device")):
         assert (
-            inference._load_gpu_mel(80, np.dtype(np.float16), cast(Any, None), tmp_path)
+            inference._load_gpu_mel(80, np.dtype(np.float16), _IdleStream(), tmp_path)
             is None
         )
