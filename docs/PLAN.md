@@ -216,14 +216,16 @@ whole-process RSS and VRAM recorded vs Phase 1.
 
 ### Tasks
 
-- [ ] **T0 — Two-tree parity** (`script/parity`): `--ref-tree`/`--new-tree` so each
+- [x] **T0 — Two-tree parity** (`script/parity`): `--ref-tree`/`--new-tree` so each
   checkpoint's child runs from its own checkout (and its own `PYTHONPATH`), since new
   code can't read the old format. The Phase 1 close used a pod-only patch for this.
   Check: parity of the Phase 1 tree against itself via two trees reports OK.
-  - *In progress:* flags added; each child runs `<tree>/script/parity` from the tree with the
-    tree and its `torch2trt` submodule first on `PYTHONPATH`, and `--ref`/`--new` are
-    resolved before children change directory. Unit tests cover the launch
-    (`tests/test_parity_trees.py`). The GPU check (Phase 1 tree vs itself) is still to run.
+  - *Done:* each child runs `<tree>/script/parity` from the tree with the tree and its
+    `torch2trt` submodule first on `PYTHONPATH`; `--ref`/`--new` are resolved before
+    children change directory; unit tests in `tests/test_parity_trees.py`. GPU check on
+    glados-02 (main at d5ab71a, two checkouts, one base.en checkpoint): PARITY OK, text
+    identical on all 4 clips, p50 total 160.8 vs 161.1 ms (+0.2%), load 4.98 vs 5.01 s,
+    RSS 1,448 vs 1,450 MiB. The JSON records both trees. The pod-only patch is retired.
 - [ ] **T1 — Checkpoint converter + reader** (`whisper_trt/ckpt.py`): write the new
   format from the builder; read it with no torch. Stream engines into deserialize
   rather than holding every engine's bytes at once: the Phase 1 load peak is 389 MiB
