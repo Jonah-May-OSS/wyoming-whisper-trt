@@ -21,7 +21,7 @@ freed is room for a larger model, which matters most on unified-memory Jetson.
 - Jetson/iGPU getting the *lean* runtime (JetPack ships its own TensorRT; see
   Phase 6, which only makes it torch-free if JetPack allows it).
 
-**Status:** Phase 3 of 6 — T1 done; go/no-go on the prototype awaiting decision (Phase 2 closed 2026-12-15)
+**Status:** Phase 4 of 6 — plan awaiting approval (Phase 3 T1 done; T2–T3 run after Phase 5, decided 2026-12-15)
 
 ### Baseline and measured potential (lab k3s pod, 12 GB sm89 GPU, TRT 11.5.0.63, base.en kv_graph fp16, 2026-12-14)
 
@@ -323,6 +323,12 @@ dependencies only; the slim images come in Phase 5). Check: the prototype passes
 `script/parity` against the Python runtime (identical text) and the benchmark
 script reproduces the table.
 
+**Decided (2026-12-15):** T1 is done now; T2–T3 wait until Phase 5 closes. The
+port's goal is a smaller image, RSS and CPU, not latency, and today the NVIDIA libraries
+(TensorRT 4.5 GB, 289 MiB RSS) dwarf the Python share (~150 MB, ≤170 MiB). After Phase
+4's lean runtime and Phase 5's slim image, re-run T1's breakdown and prototype Rust
+against that floor.
+
 **Decide:**
 - **Rust or Go (or both).** TensorRT has only a C++ API, so either needs a thin C
   shim (Rust via `cxx`/bindgen, Go via cgo). Recommend: measure the Python host
@@ -355,7 +361,7 @@ script reproduces the table.
     3.0 GB; Python, numpy and cuda-python are ~100-150 MB of it. torch/triton
     (2.2 GB) are build-only and go in Phase 5. The NVIDIA libraries are the image
     floor for any language until Phase 4's lean runtime shrinks them.
-- [ ] **T2 — Prototype** (language per the decision) against the shipped engines
+- [ ] **T2 — Prototype** (after Phase 5; language per the decision) against the shipped engines
   and `manifest.json`.
 - [ ] **T3 — Benchmark** both under the same clips/runs, ABAB order, and write the
   comparison with a go/no-go recommendation.
