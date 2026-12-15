@@ -495,8 +495,11 @@ class WhisperTRT:
 
 
 class _CheckpointOps(Protocol):
-    def load(self, path: str) -> WhisperTRT: ...
-    def build(self, path: str, verbose: bool) -> None: ...
+    def load(self, path: str) -> WhisperTRT:
+        """Load the checkpoint at ``path``."""
+
+    def build(self, path: str, verbose: bool) -> None:
+        """Build a checkpoint at ``path``."""
 
 
 @dataclass(frozen=True)
