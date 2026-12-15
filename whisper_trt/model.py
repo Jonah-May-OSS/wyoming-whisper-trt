@@ -271,6 +271,19 @@ def _accepts_keyword(func: Callable[..., Any], name: str) -> bool:
         return False
 
 
+# Engines are version-compatible and leave the lean runtime out, so the serving
+# image can run them with ``tensorrt-lean`` instead of the full TensorRT wheel.
+ENGINE_BUILDER_FLAGS: tuple[str, ...] = ("VERSION_COMPATIBLE", "EXCLUDE_LEAN_RUNTIME")
+
+
+def engine_builder_flags() -> tuple[str, ...]:
+    """The builder flags engines get; empty when torch2trt can't take them."""
+    converter = getattr(torch2trt, "torch2trt", None)
+    if converter is None or not _accepts_keyword(converter, "builder_flags"):
+        return ()
+    return ENGINE_BUILDER_FLAGS
+
+
 def _torch2trt_convert(
     module: nn.Module, inputs: list[torch.Tensor], **kwargs: Any
 ) -> Any:
@@ -284,6 +297,8 @@ def _torch2trt_convert(
         converter, "timing_cache_path"
     ):
         kwargs["timing_cache_path"] = timing_cache_path()
+    if "builder_flags" not in kwargs and _accepts_keyword(converter, "builder_flags"):
+        kwargs["builder_flags"] = ENGINE_BUILDER_FLAGS
     workspace_mb = int(kwargs.get("max_workspace_size", 0)) >> 20
     logger.debug(
         "Building TensorRT engine with a %d MiB workspace; %s.",
@@ -1304,6 +1319,7 @@ class WhisperTRTBuilder(BuildSettings):
             "dims": asdict(base.dims),
             "decoder_mode": cls.effective_decoder_mode(),
             "tensorrt_version": str(tensorrt.__version__),
+            "builder_flags": list(engine_builder_flags()),
         }
         pos = cls.get_audio_encoder_extra_state(base)["positional_embedding"]
         arrays = {_POS_EMBED_ARRAY: pos.detach().cpu().numpy()}
