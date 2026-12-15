@@ -26,11 +26,9 @@ from whisper_trt.model import _load_engine_module
 from whisper_trt.runtime import Stream
 
 
-class _IdleStream(Stream):
+def _idle_stream() -> Stream:
     """A Stream that never reaches CUDA, for paths that only pass it along."""
-
-    def __init__(self) -> None:
-        self.handle = 0
+    return Stream.__new__(Stream)  # skips cudaStreamCreate: no GPU in unit CI
 
 
 class _FakeTRTModule:
@@ -239,7 +237,7 @@ def test_gpu_mel_import_failure_falls_back_to_cpu(tmp_path: Path) -> None:
 
     with patch.dict("sys.modules", {"whisper_trt.gpu_mel": None}):
         assert (
-            inference._load_gpu_mel(80, np.dtype(np.float16), _IdleStream(), tmp_path)
+            inference._load_gpu_mel(80, np.dtype(np.float16), _idle_stream(), tmp_path)
             is None
         )
 
@@ -250,6 +248,6 @@ def test_gpu_mel_init_failure_falls_back_to_cpu(tmp_path: Path) -> None:
 
     with patch.object(gpu_mel, "GpuMel", side_effect=RuntimeError("no device")):
         assert (
-            inference._load_gpu_mel(80, np.dtype(np.float16), _IdleStream(), tmp_path)
+            inference._load_gpu_mel(80, np.dtype(np.float16), _idle_stream(), tmp_path)
             is None
         )
