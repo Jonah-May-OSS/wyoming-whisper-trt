@@ -14,8 +14,9 @@ Example:
         --data-dir ./local
 """
 
-# torch and tensorrt are deliberately imported inside functions so --help
-# and argument errors never pay the CUDA initialization cost.
+# tensorrt and whisper_trt (which pulls in torch) are deliberately imported
+# inside functions so --help and argument errors never pay the CUDA
+# initialization cost.
 # pylint: disable=import-outside-toplevel
 
 import argparse
@@ -85,13 +86,13 @@ def _layer_precision(layer: dict[str, Any]) -> str:
     return "unknown"
 
 
-def _inspect_engine(engine_bytes: bytes, name: str) -> dict[str, Any]:
+def _inspect_engine(engine_bytes: bytes | memoryview, name: str) -> dict[str, Any]:
     """Deserialize one TRT engine and summarize its layer precisions."""
     import tensorrt as trt
 
     logger = trt.Logger(trt.Logger.ERROR)
     runtime = trt.Runtime(logger)
-    engine = runtime.deserialize_cuda_engine(bytes(engine_bytes))
+    engine = runtime.deserialize_cuda_engine(engine_bytes)
     if engine is None:
         return {"engine": name, "error": "failed to deserialize engine"}
 
@@ -175,9 +176,8 @@ def main() -> None:
     ensure_venv_python(str(Path(__file__).resolve()))
     args = _parse_args()
 
-    import torch
-
     from whisper_trt.cache import set_cache_dir
+    from whisper_trt.ckpt import Checkpoint
 
     if args.data_dir:
         set_cache_dir(args.data_dir)
@@ -189,22 +189,23 @@ def main() -> None:
             "(run the server or script/benchmark)."
         )
 
-    checkpoint = torch.load(engine_path, map_location="cpu")
-    targets = []
+    names = []
     if args.engine in ("encoder", "both"):
-        targets.append(("encoder", checkpoint["audio_encoder_engine"]["engine"]))
+        names.append(("encoder", "audio_encoder"))
     if args.engine in ("decoder", "both"):
         # Three decoder engines: cross-K/V projector, prefill, cached step.
-        decoder_engines = (
-            ("decoder-cross-kv", "cross_kv_engine"),
-            ("decoder-prefill", "prefill_engine"),
-            ("decoder-step", "decoder_step_graph_engine"),
-        )
-        for name, key in decoder_engines:
-            targets.append((name, checkpoint[key]["engine"]))
+        names += [
+            ("decoder-cross-kv", "cross_kv"),
+            ("decoder-prefill", "prefill"),
+            ("decoder-step", "decoder_step_graph"),
+        ]
 
     print(f"Engine file: {engine_path} ({engine_path.stat().st_size / 2**20:.1f} MiB)")
-    reports = [_inspect_engine(blob, name) for name, blob in targets]
+    reports = []
+    with Checkpoint(engine_path) as ck:
+        for name, key in names:
+            with ck.engine_bytes(key) as blob:
+                reports.append(_inspect_engine(blob, name))
     for report in reports:
         _print_report(report, args.list_layers)
 

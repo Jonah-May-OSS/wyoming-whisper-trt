@@ -102,7 +102,7 @@ class TestArchKeyedFilename:
                 get_model_filename(
                     "base.en", "float16", decoder_mode="kv", max_workspace_mb=1024
                 )
-                == "base_en_trt_float16_kvgraph4_ws1024_sm86_trt11_2_1_2.pth"
+                == "base_en_trt_float16_kvgraph4_ws1024_sm86_trt11_2_1_2.wtrt"
             )
 
     def test_different_trt_versions_never_share_a_filename(self) -> None:
@@ -162,7 +162,7 @@ class _FakeBuilder:
 @pytest.fixture(name="cached_engine")
 def _cached_engine(tmp_path: Path) -> Path:
     """A pre-existing (stale) engine checkpoint in a shared cache dir."""
-    path = tmp_path / "base_en_trt_float16_kv4_ws1024_sm86.pth"
+    path = tmp_path / "base_en_trt_float16_kv4_ws1024_sm86.wtrt"
     path.write_bytes(b"stale engine from another GPU")
     return path
 
@@ -323,7 +323,7 @@ def test_abandoned_tmp_cleanup_spares_a_stalled_writer(tmp_path: Path) -> None:
 
     from whisper_trt.model import _ABANDONED_TMP_SECONDS, _reclaim_abandoned_tmp
 
-    target = "base_en_trt_float16_kv4_ws1024_sm86.pth"
+    target = "base_en_trt_float16_kv4_ws1024_sm86.wtrt"
     stalled = tmp_path / f"{target}.live.tmp"
     dead = tmp_path / f"{target}.dead.tmp"
     for f in (stalled, dead):
@@ -348,7 +348,7 @@ def test_abandoned_tmp_cleanup_waits_for_a_writer_still_creating(
         _tmp_creation_guard,
     )
 
-    target = "base_en_trt_float16_kv4_ws1024_sm86.pth"
+    target = "base_en_trt_float16_kv4_ws1024_sm86.wtrt"
     created = tmp_path / f"{target}.new.tmp"
     old = time.time() - _ABANDONED_TMP_SECONDS - 60
     with _tmp_creation_guard(str(tmp_path), target, cleanup=False):
@@ -369,7 +369,7 @@ def test_writer_stops_when_the_creation_guard_is_unavailable(
     """Without the guard a writer raises instead of racing cleanup."""
     from whisper_trt.model import _tmp_creation_guard
 
-    target = "base_en_trt_float16_kv4_ws1024_sm86.pth"
+    target = "base_en_trt_float16_kv4_ws1024_sm86.wtrt"
     # A directory where the guard file belongs makes opening it fail.
     (tmp_path / f".{target}.lock").mkdir()
     with (

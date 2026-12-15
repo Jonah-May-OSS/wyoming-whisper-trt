@@ -6,6 +6,7 @@ behaves the same whether or not capture succeeded. The arithmetic itself is
 the engines' and is covered by the end-to-end test on the GPU runner.
 """
 
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -437,7 +438,7 @@ class TestPrefillEngineLoading:
         monkeypatch.setattr(model_mod, "_load_engine_module", fake_load)
         monkeypatch.setattr(model_mod.TextDecoderTRTKVGraph, "__init__", _capture_init)
         decoder = WhisperTRTBuilder._load_text_decoder(
-            {"decoder_mode": mode}, cast(Any, None)
+            cast(Any, SimpleNamespace(meta={"decoder_mode": mode})), cast(Any, None)
         )
         return decoder, loaded
 
@@ -447,13 +448,13 @@ class TestPrefillEngineLoading:
     def test_graph_mode_skips_it_when_told(self, monkeypatch) -> None:
         WhisperTRTBuilder.load_prefill_engine = False
         decoder, loaded = self._load(monkeypatch, "kv_graph")
-        assert "prefill_engine" not in loaded
+        assert "prefill" not in loaded
         assert decoder.engines.prefill is None
 
     def test_graph_mode_loads_it_when_enabled(self, monkeypatch) -> None:
         WhisperTRTBuilder.load_prefill_engine = True
         decoder, loaded = self._load(monkeypatch, "kv_graph")
-        assert "prefill_engine" in loaded
+        assert "prefill" in loaded
         assert decoder.engines.prefill is not None
 
     def test_an_old_dynamic_kv_checkpoint_is_refused(self, monkeypatch) -> None:
@@ -466,7 +467,7 @@ class TestPrefillEngineLoading:
         WhisperTRTBuilder.cuda_graphs = graphs
         decoder, loaded = self._load(monkeypatch, "kv_graph")
         assert decoder.use_graph is graphs
-        assert "decoder_step_graph_engine" in loaded
+        assert "decoder_step_graph" in loaded
 
 
 def _capture_init(self, engines, *args, use_graph: bool = True) -> None:

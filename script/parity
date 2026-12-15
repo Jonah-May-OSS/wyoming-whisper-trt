@@ -9,7 +9,7 @@ clip.  Results are collected as JSON, merged across rounds and printed as a
 fixed-width table.
 
 Example:
-    .venv/bin/python script/parity --ref old.pth --new new.pth
+    .venv/bin/python script/parity --ref old.wtrt --new new.wtrt
 
 When the two checkpoints come from different code (a format change, say), give
 each side its own checkout with ``--ref-tree`` / ``--new-tree``: that side's

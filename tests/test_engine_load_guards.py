@@ -10,6 +10,9 @@ torch2trt.
 Everything here mocks the TRT layer out, so these run on CPU-only CI runners.
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -41,8 +44,34 @@ def _patch_module(engine: Any, context: Any):
     )
 
 
-def _checkpoint() -> dict[str, Any]:
-    return {"prefill_engine": b"a serialized plan"}
+class _FakeCheckpoint:
+    """Stand-in for ``whisper_trt.ckpt.Checkpoint`` holding one engine."""
+
+    def __init__(self) -> None:
+        self.engines = {
+            "prefill": SimpleNamespace(
+                input_names=("x",),
+                output_names=("y",),
+                input_flattener=None,
+                output_flattener=None,
+            )
+        }
+        self.mapped = False
+        self.view: memoryview | None = None
+
+    @contextmanager
+    def engine_bytes(self, name: str) -> Iterator[memoryview]:
+        _ = self.engines[name]  # an unknown name is a KeyError, as in the real one
+        self.view = memoryview(b"a serialized plan")
+        self.mapped = True
+        try:
+            yield self.view
+        finally:
+            self.mapped = False
+
+
+def _checkpoint() -> Any:
+    return _FakeCheckpoint()
 
 
 @pytest.fixture(autouse=True)
@@ -61,7 +90,7 @@ def test_missing_engine_is_an_incompatible_engine_error() -> None:
         _patch_module(engine=None, context=object()),
         pytest.raises(IncompatibleEngineError),
     ):
-        _load_engine_module(_checkpoint(), "prefill_engine", "prefill")
+        _load_engine_module(_checkpoint(), "prefill", "prefill")
 
 
 def test_missing_context_is_an_engine_context_error() -> None:
@@ -70,7 +99,7 @@ def test_missing_context_is_an_engine_context_error() -> None:
         _patch_module(engine=object(), context=None),
         pytest.raises(EngineContextError) as excinfo,
     ):
-        _load_engine_module(_checkpoint(), "prefill_engine", "prefill")
+        _load_engine_module(_checkpoint(), "prefill", "prefill")
 
     # Naming the engine is the whole point: three of them are loaded in a row
     # and the traceback used to point at none of them.
@@ -91,19 +120,41 @@ def test_missing_context_does_not_trigger_a_rebuild() -> None:
 def test_live_module_is_returned() -> None:
     engine, context = object(), object()
     with _patch_module(engine=engine, context=context):
-        module = _load_engine_module(_checkpoint(), "prefill_engine", "prefill")
+        module = _load_engine_module(_checkpoint(), "prefill", "prefill")
 
     assert module.engine is engine
     assert module.context is context
 
 
-def test_engine_state_is_popped_from_the_checkpoint() -> None:
-    """The serialized plan must not stay referenced after deserialization."""
+def test_engine_is_unmapped_after_deserialization() -> None:
+    """The serialized plan must not stay mapped once TensorRT has copied it."""
     checkpoint = _checkpoint()
     with _patch_module(engine=object(), context=object()):
-        _load_engine_module(checkpoint, "prefill_engine", "prefill")
+        _load_engine_module(checkpoint, "prefill", "prefill")
 
-    assert "prefill_engine" not in checkpoint
+    assert not checkpoint.mapped
+
+
+def test_state_dict_matches_what_torch2trt_reads() -> None:
+    """Names become lists, and an absent flattener stays an absent key."""
+    seen: dict[str, Any] = {}
+
+    class _Recording(_FakeTRTModule):
+        def load_state_dict(self, state_dict: Any) -> None:
+            seen.update(state_dict)
+
+    checkpoint = _checkpoint()
+    with patch(
+        "whisper_trt.model._new_trt_module",
+        return_value=_Recording(object(), object()),
+    ):
+        _load_engine_module(checkpoint, "prefill", "prefill")
+
+    assert bytes(seen["engine"]) == b"a serialized plan"
+    assert seen["input_names"] == ["x"]
+    assert seen["output_names"] == ["y"]
+    assert "input_flattener" not in seen
+    assert "output_flattener" not in seen
 
 
 class _FakeModel:
@@ -151,7 +202,7 @@ def test_warm_up_failure_is_fatal() -> None:
     )
     builders, exists = _patch_builder(model)
     with builders, exists, pytest.raises(RuntimeError) as excinfo:
-        load_trt_model("base.en", path="/nonexistent/base.en.pth", build=False)
+        load_trt_model("base.en", path="/nonexistent/base.en.wtrt", build=False)
 
     message = str(excinfo.value)
     assert "base.en" in message
@@ -163,7 +214,9 @@ def test_warm_up_success_returns_the_model() -> None:
     model = _FakeModel()
     builders, exists = _patch_builder(model)
     with builders, exists:
-        loaded = load_trt_model("base.en", path="/nonexistent/base.en.pth", build=False)
+        loaded = load_trt_model(
+            "base.en", path="/nonexistent/base.en.wtrt", build=False
+        )
 
     assert loaded is model
     assert model.transcribe_calls == 1
