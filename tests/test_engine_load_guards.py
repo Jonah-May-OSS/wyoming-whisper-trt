@@ -172,6 +172,10 @@ class _FakeModel:
     def __init__(self, error: BaseException | None = None) -> None:
         self._error = error
         self.transcribe_calls = 0
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
 
     def transcribe(self, *args: Any, **kwargs: Any) -> dict[str, str]:
         self.transcribe_calls += 1
@@ -217,6 +221,7 @@ def test_warm_up_failure_is_fatal() -> None:
     assert "base.en" in message
     assert "set_tensor_address" in message
     assert model.transcribe_calls == 1
+    assert model.closed  # its engines and buffers do not outlive the failure
 
 
 def test_warm_up_success_returns_the_model() -> None:
@@ -229,6 +234,7 @@ def test_warm_up_success_returns_the_model() -> None:
 
     assert loaded is model
     assert model.transcribe_calls == 1
+    assert not model.closed
 
 
 def test_gpu_mel_import_failure_falls_back_to_cpu(tmp_path: Path) -> None:
@@ -251,3 +257,27 @@ def test_gpu_mel_init_failure_falls_back_to_cpu(tmp_path: Path) -> None:
             inference._load_gpu_mel(80, np.dtype(np.float16), _idle_stream(), tmp_path)
             is None
         )
+
+
+class _Part:
+    """Records when a model part is freed."""
+
+    def __init__(self, name: str, log: list[str]) -> None:
+        self.name, self.log = name, log
+
+    def close(self) -> None:
+        self.log.append(self.name)
+
+    def destroy(self) -> None:
+        self.log.append(self.name)
+
+
+def test_release_frees_users_before_what_they_use() -> None:
+    """A failed load frees what it built, decoder first and stream last."""
+    from whisper_trt import inference
+
+    log: list[str] = []
+    parts = [_Part(n, log) for n in ("decoder", "encoder", "mel", "engines", "stream")]
+    *users, stream = parts
+    inference._release(*users, stream=stream)
+    assert log == ["decoder", "encoder", "mel", "engines", "stream"]

@@ -79,10 +79,12 @@ def test_gpu_matches_cpu(tmp_path, n_mels: int, dtype: type[np.generic]) -> None
             mel(x, out)
             got = out.download(stream)[0].astype(np.float32)
             np.testing.assert_allclose(got, ref, atol=tol, rtol=0, err_msg=f"n={n}")
-        # The second instance loads the cubin the first one cached.
-        assert any(tmp_path.glob("whisper-mel-sm*.cubin"))
+        # The second instance loads the cubin the first one cached. PTX (NVRTC
+        # older than the GPU) is JIT-linked per load and never cached.
+        cached = mel.source == "cubin"
+        assert any(tmp_path.glob("whisper-mel-sm*.cubin")) == cached
         again = gpu_mel.GpuMel(n_mels, dtype, stream, cache_dir=tmp_path)
-        assert again.source == "cache"
+        assert again.source == ("cache" if cached else "ptx")
         again.close()
     finally:
         out.free()

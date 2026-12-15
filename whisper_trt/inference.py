@@ -31,6 +31,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -73,6 +74,29 @@ def _tokenizer_for(n_vocab: int, *, english_only: bool) -> Tokenizer:
     )
 
 
+class _Closes(Protocol):
+    def close(self) -> None:
+        """Free what this part holds (idempotent)."""
+
+
+class _Destroys(Protocol):
+    def destroy(self) -> None:
+        """Free this handle (idempotent)."""
+
+
+def _release(*parts: _Closes | None, stream: _Destroys | None) -> None:
+    """Free a model's parts in order, then the stream they all run on.
+
+    Pass users before what they use (decoder, encoder, mel, engines); each
+    close is idempotent and a part never built is None.
+    """
+    for part in parts:
+        if part is not None:
+            part.close()
+    if stream is not None:
+        stream.destroy()
+
+
 def _load_gpu_mel(
     n_mels: int, dtype: np.dtype, stream: Stream, cache_dir: Path
 ) -> GpuMel | None:
@@ -102,9 +126,8 @@ def _load_gpu_mel(
 class WhisperTRT:
     """A loaded TRT Whisper checkpoint, ready to transcribe.
 
-    Owns its CUDA stream and engines; call :meth:`close` to free them (it is
-    idempotent and also runs when the object is garbage-collected via the
-    runtime objects' own finalisers).
+    Owns its CUDA stream and engines; call :meth:`close` to free them. It is
+    idempotent, and also runs when the model is garbage-collected.
     """
 
     def __init__(
@@ -127,6 +150,12 @@ class WhisperTRT:
         self.decoder = decoder
         self.tokenizer = tokenizer
         self.verbose = verbose
+        # Holds the parts, not self, so it cannot keep the model alive. Not at
+        # exit: the process teardown frees the device anyway, in no set order.
+        self._finalizer = weakref.finalize(
+            self, _release, decoder, encoder, gpu_mel, engines, stream=stream
+        )
+        self._finalizer.atexit = False
 
     @classmethod
     def load(cls, path: str, *, english_only: bool = False) -> WhisperTRT:
@@ -185,15 +214,28 @@ class WhisperTRT:
                 names.append(PREFILL)
             try:
                 engines = EngineSet.load(ck, names)
-                pos_table = ck.array(POS_EMBED_ARRAY)
             except (CheckpointFormatError, KeyError) as err:
                 # A missing engine or a corrupt (CRC-failing) plan.
                 raise IncompatibleEngineError(
                     f"Unreadable TRT checkpoint at {path}: {err!r}"
                 ) from err
+            try:
+                pos_table = ck.array(POS_EMBED_ARRAY)
+            except (CheckpointFormatError, KeyError) as err:
+                engines.close()
+                raise IncompatibleEngineError(
+                    f"Unreadable TRT checkpoint at {path}: {err!r}"
+                ) from err
+            except BaseException:
+                engines.close()
+                raise
 
-        stream = Stream()
+        stream: Stream | None = None
+        encoder: AudioEncoder | None = None
+        decoder: GraphDecoder | None = None
+        gpu_mel: GpuMel | None = None
         try:
+            stream = Stream()
             encoder = AudioEncoder(engines[ENCODER], pos_table, stream)
             decoder = GraphDecoder(
                 engines,
@@ -205,13 +247,13 @@ class WhisperTRT:
                 stream=stream,
                 use_graph=BuildSettings.cuda_graphs,
             )
+            gpu_mel = _load_gpu_mel(
+                int(dims["n_mels"]), encoder.mel_dtype, stream, Path(path).parent
+            )
+            tokenizer = _tokenizer_for(n_vocab, english_only=english_only)
         except BaseException:
-            engines.close()
-            stream.destroy()
+            _release(decoder, encoder, gpu_mel, engines, stream=stream)
             raise
-        gpu_mel = _load_gpu_mel(
-            int(dims["n_mels"]), encoder.mel_dtype, stream, Path(path).parent
-        )
         # Mapping the plans leaves freed arenas behind on the host heap.
         device.trim_host_heap()
         return cls(
@@ -220,19 +262,14 @@ class WhisperTRT:
             stream=stream,
             encoder=encoder,
             decoder=decoder,
-            tokenizer=_tokenizer_for(n_vocab, english_only=english_only),
+            tokenizer=tokenizer,
             gpu_mel=gpu_mel,
             verbose=BuildSettings.verbose,
         )
 
     def close(self) -> None:
         """Free the decoder, encoder, engines and stream (idempotent)."""
-        self.decoder.close()
-        self.encoder.close()
-        if self.gpu_mel is not None:
-            self.gpu_mel.close()
-        self.engines.close()
-        self.stream.destroy()
+        self._finalizer()
 
     @staticmethod
     def _normalize_audio_input(audio_in: str | np.ndarray) -> np.ndarray:
@@ -673,6 +710,7 @@ def load_trt_model(
         # Deliberately broad. The point is to fail on ANY startup fault, and a
         # half-initialised TRT module raises AttributeError/TypeError on
         # NoneType rather than anything in the RuntimeError family.
+        trt_model.close()  # the caller never gets it, so free the GPU here
         raise RuntimeError(
             f"Whisper TRT model '{name}' loaded but failed its start-up "
             f"transcription, so it cannot serve requests: {err}"

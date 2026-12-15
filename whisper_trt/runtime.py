@@ -566,7 +566,12 @@ class GraphDecoder:
         self._host_pos = 0
         self._pending: deque[int] = deque()
         self._readback_next = 0
-        self._allocate()
+        self._readback: list[tuple[PinnedArray, Event]] = []
+        try:
+            self._allocate()
+        except BaseException:
+            self.close()  # frees whatever _allocate got to before it failed
+            raise
 
     def _allocate(self) -> None:
         step = self.step_engine
@@ -870,8 +875,8 @@ class GraphDecoder:
             event.destroy()
             host.free()
         self._readback = []
-        self._sot.free()
         for name in (
+            "_sot",
             "_cache",
             "_cross",
             "_new_kv",
