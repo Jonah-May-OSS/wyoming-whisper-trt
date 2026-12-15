@@ -347,6 +347,14 @@ script reproduces the table.
     transcribing because CUDA spin-waits in the syncs, not Python work.
   - So a Rust/Go port could save at most ~2.6 ms (~7%) of latency. The spin-wait
     CPU can be cut in Python by setting blocking sync (`cudaDeviceScheduleBlockingSync`).
+  - Where the footprint is (what a port could remove): RSS 541 MiB after warm-up =
+    TensorRT libs 289 + GPU device maps 65 + CUDA libs 17 (371 MiB any language pays)
+    + heap/anon 136 (TensorRT host buffers and Python objects mixed) + Python
+    interpreter and extension `.so` files 23. So a port saves at most ~170 MiB (31%),
+    likely less. Image: the venv is 11 GB, of which tensorrt_libs 4.5 GB + nvidia
+    3.0 GB; Python, numpy and cuda-python are ~100-150 MB of it. torch/triton
+    (2.2 GB) are build-only and go in Phase 5. The NVIDIA libraries are the image
+    floor for any language until Phase 4's lean runtime shrinks them.
 - [ ] **T2 — Prototype** (language per the decision) against the shipped engines
   and `manifest.json`.
 - [ ] **T3 — Benchmark** both under the same clips/runs, ABAB order, and write the
