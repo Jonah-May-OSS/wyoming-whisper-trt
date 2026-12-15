@@ -216,6 +216,18 @@ MODEL_FILENAMES = {
 }
 
 
+def checkpoint_identity(model: str) -> dict[str, str]:
+    """Configuration shared by the checkpoint writer and the init container."""
+    return {
+        "model": model,
+        "compute_type": BuildSettings.get_compute_type(),
+        "gpu_arch": device.get_device_arch_tag(),
+        "gpu_name": device.device_name(),
+        "tensorrt_version": device.trt_version(),
+        "decoder_mode": BuildSettings.effective_decoder_mode(),
+    }
+
+
 def get_model_filename(
     name: str,
     quant_mode: str,
@@ -248,7 +260,7 @@ def get_model_filename(
     Returns:
         str: Filename with the quant mode, schema, workspace, GPU architecture,
             and TensorRT version embedded
-            (e.g. "tiny_trt_float16_kvgraph4_ws1024_sm89_trt11_2_1_2.wtrt").
+            (e.g. "tiny_trt_float16_kvgraph4_ws1024_sm89_nvidia-geforce-rtx-4070-ti_trt11_2_1_2.wtrt").
 
     Raises:
         RuntimeError: If ``name`` is not a recognised model name or if
@@ -269,11 +281,12 @@ def get_model_filename(
         if max_workspace_mb is not None
         else (BuildSettings.max_workspace_size >> 20)
     )
+    gpu = re.sub(r"[^a-z0-9]+", "-", device.device_name().lower()).strip("-")
     base = MODEL_FILENAMES[name]
     stem, ext = os.path.splitext(base)
     return (
         f"{stem}_{quant_mode}_{schema}_ws{workspace_mb}"
-        f"_{device.get_device_arch_tag()}_{device.get_trt_version_tag()}{ext}"
+        f"_{device.get_device_arch_tag()}_{gpu}_{device.get_trt_version_tag()}{ext}"
     )
 
 

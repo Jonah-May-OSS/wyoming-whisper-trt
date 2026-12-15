@@ -441,6 +441,7 @@ only the full wheel exists) and runs engines built with `VERSION_COMPATIBLE` +
   TensorRT 11.5.0.63 and served the expected lamp transcript over Wyoming TCP.
 
 ### Close recap
+
 Closed 2026-12-15. The server now runs version-compatible engines with lean
 TensorRT. On glados-02, base.en FP16 matched Phase 2 on all four fixtures.
 RSS fell from 631 to 279 MiB and summed p50 rose from 68.0 to 70.1 ms.
@@ -480,8 +481,12 @@ pod RSS/VRAM recorded vs today.
 
 ### Tasks
 
-- [ ] **T1 — Builder CLI** (`python -m whisper_trt.build --model ... --data-dir ...`),
+- [x] **T1 — Builder CLI** (`python -m whisper_trt.build --model ... --data-dir ...`),
   idempotent.
+  Done. The CLI checks the manifest before importing torch. Cache filenames now
+  include the GPU name as well as SM, so existing caches rebuild once. On glados-02
+  the second base.en FP16 invocation took 0.32 s, left the checkpoint unchanged
+  and imported no torch, torch2trt or Whisper. All six identity mismatch checks passed.
 - [ ] **T2 — Dockerfile targets**: `builder` (NGC TRT base, today's venv) and
   `runtime` (ubuntu:24.04 + runtime venv only, keeping the venv-python assertion).
 - [ ] **T3 — Compose** one-shot `engine-builder` service with
