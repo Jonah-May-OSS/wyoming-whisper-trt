@@ -4,6 +4,10 @@ openai-whisper==20250625
 tensorrt_cu13_bindings~=11.5.0.63
 tensorrt_cu13_libs~=11.5.0.63
 tensorrt~=11.5.0.63
+# The torch-free runtime (whisper_trt/runtime.py) drives the GPU through
+# cuda-python. torch already pulls it in today; pinned here because it is a
+# direct import and stays one once torch leaves the serving image.
+cuda-bindings~=13.5.0
 # TensorRT 11 removed weak typing: the FP16/INT8 builder flags are gone and
 # precision has to be expressed in the ONNX graph handed to the parser. ModelOpt
 # rewrites the graph for both — AutoCast casts an FP32 graph to FP16, and the
