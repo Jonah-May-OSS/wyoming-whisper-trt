@@ -21,8 +21,9 @@ freed is room for a larger model, which matters most on unified-memory Jetson.
 - Jetson/iGPU getting the *lean* runtime (JetPack ships its own TensorRT; see
   Phase 6, which only makes it torch-free if JetPack allows it).
 
-**Status:** Whisper 1.5.0 and GLaDOS 2.3.0 shipped. Phase 3 resumes for
-Whisper 2.0.0. Phase 6 still needs Jetson hardware.
+**Status:** Whisper 1.5.0 remains the published default. The
+[2.0.0 Rust preview](../DEPLOYMENT.md#rust-preview) is opt-in on main.
+Phases 3 and 7 are complete. Phase 6 awaits Jetson hardware.
 
 ### Baseline and measured potential (lab k3s pod, 12 GB sm89 GPU, TRT 11.5.0.63, base.en kv_graph fp16, 2026-12-14)
 
@@ -600,6 +601,19 @@ as GLaDOS. Keep model export separate from deployment.
   The read-only server passed 30 speech requests, silence and concurrent
   clients on each launch. See [deployment and limits](../DEPLOYMENT.md#rust-preview).
   The preview remains opt-in alongside the 1.5.0 defaults.
+
+### Close recap
+
+Closed 2026-12-16 after all 11 checks passed on #1202. CI verified offline
+model delivery on amd64 and arm64. GPU parity was measured on an amd64
+RTX 4080. The Rust builder and server run without Python on the target.
+Exporting a new model still requires Python on the build host.
+
+With matched timings, transcripts were exact. RSS fell from 308 to 264 MiB
+and summed fixture p50 fell from 33.9 to 31.3 ms. Load time rose from
+0.513 to 0.653 s and one fixture's p99 increased. Track independent
+cold-build punctuation differences separately. Keep 1.5.0 available for
+INT8 export, simple decoding and graph-free inference.
 
 ## Deferred
 
