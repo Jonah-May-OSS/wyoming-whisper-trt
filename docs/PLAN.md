@@ -354,7 +354,7 @@ also measures the native GLaDOS inference floor.
     3.0 GB; Python, numpy and cuda-python are ~100-150 MB of it. torch/triton
     (2.2 GB) are build-only and go in Phase 5. The NVIDIA libraries are the image
     floor for any language until Phase 4's lean runtime shrinks them.
-- [ ] **T2 — Prototype** Rust against the shipped engines and `manifest.json`.
+- [x] **T2 — Prototype** Rust against the shipped engines and `manifest.json`.
   - [x] Read and write bounded Wyoming frames for both services. Match Python
     inline and detached JSON, binary payloads and partial reads.
   - [x] Read version 1 checkpoints. The [Rust inspector](../native/README.md)
@@ -370,8 +370,11 @@ also measures the native GLaDOS inference floor.
   - [x] Share the Ubuntu base between builder and server. The amd64 builder
     fell from 11.62 GB to 4.70 GB compressed. Cold build, cache reuse and
     read-only inference passed on the RTX 4080. ARM64 remains unmeasured.
-  - [ ] Run mel, encoder, greedy decode and prompt encoding through a minimal
+  - [x] Run mel, encoder, greedy decode and prompt encoding through a minimal
     Wyoming handler. Compare transcripts with `script/parity` before T3.
+    The native server matched every fixture on base.en and multilingual base
+    with the same FP16 engines on the RTX 3050. Prompt encoding matched 10,543
+    Python cases. Streaming, two clients and silence passed over TCP.
 - [ ] **T3 — Benchmark** both under the same clips/runs, ABAB order, and write the
   comparison with a go/no-go recommendation.
 

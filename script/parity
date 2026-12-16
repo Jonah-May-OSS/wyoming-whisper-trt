@@ -4,12 +4,13 @@
 
 The parent process never imports torch, tensorrt, whisper or whisper_trt.  For
 every round and every checkpoint it spawns a child process (this same file with
-the hidden ``--single`` flag) that loads the engine, warms up and times each
+the hidden ``--single`` flag, or a native candidate) that loads the engine, warms up and times each
 clip.  Results are collected as JSON, merged across rounds and printed as a
 fixed-width table.
 
 Example:
     .venv/bin/python script/parity --ref old.wtrt --new new.wtrt
+    .venv/bin/python script/parity --ref model.wtrt --new model.wtrt --new-native ./whisper-server
 
 When the two checkpoints come from different code (a format change, say), give
 each side its own checkout with ``--ref-tree`` / ``--new-tree``: that side's
@@ -27,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -53,6 +55,7 @@ class SideResults:
     texts: dict[str, str] = field(default_factory=dict)
     deterministic: dict[str, bool] = field(default_factory=dict)
     ms: dict[str, list[float]] = field(default_factory=dict)
+    cpu_ms: dict[str, list[float]] = field(default_factory=dict)
     load_s: list[float] = field(default_factory=list)
     rss_mib: list[float] = field(default_factory=list)
     hwm_mib: list[float] = field(default_factory=list)
@@ -102,8 +105,23 @@ def _resolve_clips(args: argparse.Namespace) -> list[Path]:
 
 
 def _load_audio(path: Path) -> Any:
-    """Decode audio to mono float32 @ 16 kHz with ffmpeg (child only)."""
+    """Read native PCM directly and let ffmpeg convert other formats."""
     import numpy as np
+
+    if path.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(path), "rb") as wav:
+                if (
+                    wav.getcomptype() == "NONE"
+                    and wav.getnchannels() == 1
+                    and wav.getsampwidth() == 2
+                    and wav.getframerate() == 16000
+                ):
+                    pcm = wav.readframes(wav.getnframes())
+                    return np.frombuffer(pcm, "<i2").astype(np.float32) / 32768.0
+        except (wave.Error, EOFError):
+            # ffmpeg can still handle e.g. float WAVs unsupported by wave.
+            pass
 
     out = subprocess.run(
         [
@@ -149,8 +167,11 @@ def _meminfo() -> tuple[float | None, float | None]:
 def _run_single(args: argparse.Namespace) -> int:
     """Child mode: time one checkpoint over the given clips, write JSON."""
     sys.path.insert(0, str(PROGRAM_DIR))
+    from whisper_trt import device
     from whisper_trt.inference import load_trt_model
 
+    # Match the deployed server before any device query creates a context.
+    device.configure_blocking_sync()
     runs = args.runs
 
     t0 = time.perf_counter()
@@ -166,10 +187,13 @@ def _run_single(args: argparse.Namespace) -> int:
         model.transcribe(audio, language=args.language)
         texts: list[str] = []
         ms: list[float] = []
+        cpu_ms: list[float] = []
         for _ in range(runs):
+            cpu_start = time.process_time()
             t = time.perf_counter()
             result = model.transcribe(audio, language=args.language)
             ms.append((time.perf_counter() - t) * 1000.0)
+            cpu_ms.append((time.process_time() - cpu_start) * 1000.0)
             texts.append(result["text"].strip())
         # Key by the full path so two clips with the same basename stay apart;
         # the table prints the basename.
@@ -177,6 +201,7 @@ def _run_single(args: argparse.Namespace) -> int:
             "text": texts[0],
             "deterministic": len(set(texts)) == 1,
             "ms": ms,
+            "cpu_ms": cpu_ms,
         }
 
     rss, hwm = _meminfo()
@@ -199,6 +224,7 @@ def _child_launch(
     language: str,
     runs: int,
     out: Path,
+    native: Path | None = None,
 ) -> tuple[list[str], Path, dict[str, str] | None]:
     """Build the command, working directory and environment for one child.
 
@@ -207,6 +233,21 @@ def _child_launch(
     (falling back to this file if the tree predates it), run from the tree
     with the tree and its ``torch2trt`` submodule ahead of ``PYTHONPATH``.
     """
+    if native is not None:
+        cmd = [
+            str(native.resolve()),
+            "--checkpoint",
+            str(ckpt),
+            "--language",
+            language,
+            "--runs",
+            str(runs),
+            "--out",
+            str(out),
+            "--clips",
+            *[str(c) for c in clips],
+        ]
+        return cmd, PROGRAM_DIR, None
     script = Path(__file__).resolve()
     cwd = PROGRAM_DIR
     env: dict[str, str] | None = None
@@ -254,11 +295,22 @@ def _run_child(
     language: str,
     runs: int,
     out: Path,
+    native: Path | None = None,
 ) -> dict[str, Any]:
     """Run one measurement child and return its JSON payload."""
-    cmd, cwd, env = _child_launch(tree, ckpt, clips, model, language, runs, out)
+    cmd, cwd, env = _child_launch(tree, ckpt, clips, model, language, runs, out, native)
     subprocess.run(cmd, check=True, cwd=cwd, env=env)
-    return json.loads(Path(out).read_text())
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    if set(payload["clips"]) != {str(c.resolve()) for c in clips}:
+        raise ValueError(f"{cmd[0]} returned the wrong set of clips")
+    for name, entry in payload["clips"].items():
+        if len(entry["ms"]) != runs or (
+            "cpu_ms" in entry and len(entry["cpu_ms"]) != runs
+        ):
+            raise ValueError(
+                f"{cmd[0]} returned the wrong number of timings for {name}"
+            )
+    return payload
 
 
 def _merge_round(side: SideResults, payload: dict[str, Any]) -> None:
@@ -270,6 +322,8 @@ def _merge_round(side: SideResults, payload: dict[str, Any]) -> None:
         side.hwm_mib.append(float(payload["hwm_mib"]))
     for name, entry in payload["clips"].items():
         side.ms.setdefault(name, []).extend(float(v) for v in entry["ms"])
+        if "cpu_ms" in entry:
+            side.cpu_ms.setdefault(name, []).extend(float(v) for v in entry["cpu_ms"])
         text = str(entry["text"])
         stable = bool(entry["deterministic"])
         if name not in side.texts:
@@ -281,6 +335,21 @@ def _merge_round(side: SideResults, payload: dict[str, Any]) -> None:
             )
 
 
+def _pcm_clip(path: Path, dest: Path) -> Path:
+    """Normalize once outside the timed children, preserving exact PCM values."""
+    try:
+        with wave.open(str(path), "rb") as wav:
+            if wav.getparams()[:3] == (1, 2, 16000) and wav.getcomptype() == "NONE":
+                return path
+    except (wave.Error, EOFError):
+        pass
+    audio = _load_audio(path)
+    with wave.open(str(dest), "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes((audio * 32768.0).astype("<i2").tobytes())
+    return dest
+
+
 def _collect(
     ckpts: tuple[Path, Path],
     trees: tuple[Path | None, Path | None],
@@ -289,16 +358,35 @@ def _collect(
     language: str,
     runs: int,
     rounds: int,
+    new_native: Path | None = None,
 ) -> tuple[SideResults, SideResults]:
     """Run ``rounds`` rounds, alternating ref then new (ABAB), and merge them."""
     sides = (SideResults(), SideResults())
     with tempfile.TemporaryDirectory() as tmp:
+        inputs = [
+            _pcm_clip(path, Path(tmp) / f"clip-{i}.wav") if new_native else path
+            for i, path in enumerate(clips)
+        ]
+        original = {
+            str(src.resolve()): str(path.resolve())
+            for src, path in zip(inputs, clips, strict=True)
+        }
         for i in range(rounds):
             for j, (ckpt, tree, side) in enumerate(
                 zip(ckpts, trees, sides, strict=True)
             ):
                 out = Path(tmp) / f"round-{i}-{j}.json"
-                payload = _run_child(tree, ckpt, clips, model, language, runs, out)
+                payload = _run_child(
+                    tree,
+                    ckpt,
+                    inputs,
+                    model,
+                    language,
+                    runs,
+                    out,
+                    new_native if j == 1 else None,
+                )
+                payload["clips"] = {original[k]: v for k, v in payload["clips"].items()}
                 _merge_round(side, payload)
     return sides
 
@@ -348,6 +436,27 @@ def _print_table(names: list[str], ref: SideResults, new: SideResults) -> None:
             print(f"  new: {new.texts.get(name, '')!r}")
 
 
+def _print_runtime_details(
+    names: list[str], ref: SideResults, new: SideResults
+) -> None:
+    """CPU % is CPU time divided by timed wall time, with 100% equal to one core."""
+    print("\nPer clip: wall p99 ms | process CPU p50 ms | process CPU % of one core")
+    for name in names:
+        for label, side in (("ref", ref), ("new", new)):
+            wall = side.ms[name]
+            cpu = side.cpu_ms.get(name, [])
+            p99 = (
+                statistics.quantiles(wall, n=100, method="inclusive")[98]
+                if len(wall) > 1
+                else wall[0]
+            )
+            pct = 100 * sum(cpu) / sum(wall) if cpu and sum(wall) else None
+            print(
+                f"{Path(name).name:<44} {label} {p99:8.2f} | "
+                f"{_fmt(_p50(cpu), 8, 2)} | {_fmt(pct, 8)}"
+            )
+
+
 def _print_totals(ref: SideResults, new: SideResults) -> tuple[float, float, float]:
     ref_total = sum(v for v in (_p50(m) for m in ref.ms.values()) if v is not None)
     new_total = sum(v for v in (_p50(m) for m in new.ms.values()) if v is not None)
@@ -380,11 +489,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="checkout whose code loads --ref (default: this one)",
     )
-    parser.add_argument(
+    candidate = parser.add_mutually_exclusive_group()
+    candidate.add_argument(
         "--new-tree",
         type=Path,
         default=None,
         help="checkout whose code loads --new (default: this one)",
+    )
+    candidate.add_argument(
+        "--new-native", type=Path, help="Rust whisper-server binary to run on --new"
     )
     parser.add_argument("--model", default=DEFAULT_MODEL, help="model name")
     parser.add_argument("--language", default=DEFAULT_LANGUAGE, help="language code")
@@ -442,6 +555,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.eval_dir is not None and not args.eval_dir.is_dir():
         print(f"--eval-dir is not a directory: {args.eval_dir}", file=sys.stderr)
         return 2
+    if args.new_native is not None:
+        args.new_native = args.new_native.resolve()
+        if not args.new_native.is_file() or not os.access(args.new_native, os.X_OK):
+            print(f"--new-native is not executable: {args.new_native}", file=sys.stderr)
+            return 2
 
     for flag, tree in (("--ref-tree", args.ref_tree), ("--new-tree", args.new_tree)):
         if tree is not None and not tree.is_dir():
@@ -467,6 +585,7 @@ def main(argv: list[str] | None = None) -> int:
         args.language,
         args.runs,
         args.rounds,
+        args.new_native,
     )
 
     names = list(ref.texts)
@@ -475,6 +594,8 @@ def main(argv: list[str] | None = None) -> int:
             names.append(name)
 
     _print_table(names, ref, new)
+    if args.new_native is not None:
+        _print_runtime_details(names, ref, new)
     ref_total, new_total, delta = _print_totals(ref, new)
 
     if args.json_out is not None:
@@ -485,6 +606,7 @@ def main(argv: list[str] | None = None) -> int:
                     "language": args.language,
                     "runs": args.runs,
                     "rounds": args.rounds,
+                    "new_native": str(args.new_native) if args.new_native else None,
                     "clips": [str(c) for c in clips],
                     "trees": {
                         "ref": str(args.ref_tree) if args.ref_tree else None,

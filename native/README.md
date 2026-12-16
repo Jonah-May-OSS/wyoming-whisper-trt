@@ -1,7 +1,8 @@
 # Rust prototypes for Whisper 2.0.0 and GLaDOS 3.0.0
 
-These crates are separate from the deployed Python services. They do not
-perform inference. Each directory has a lockfile and runs independently.
+The experimental [Whisper server](whisper-server/README.md) runs the four
+TensorRT plans directly with the lean runtime. The published 1.5.0 server
+remains available for comparison. Each crate has a separate lockfile.
 
 - [wyoming-wire](wyoming-wire/src/lib.rs) reads and writes one event at a
   time on blocking streams. Share this crate across both servers. A header
@@ -12,8 +13,8 @@ perform inference. Each directory has a lockfile and runs independently.
   but do not authenticate downloaded plans.
 - [whisper-text](whisper-text/src/lib.rs) turns output token IDs into text.
   Its build script packs the same two vocabulary files into read-only byte
-  and offset tables. No rank hash map is needed for decoding. Initial
-  prompt encoding still requires BPE.
+  and offset tables. No rank hash map is needed for decoding. Prompt
+  encoding uses byte-pair merges with sorted, file-backed token indices.
 
 From each crate, run `cargo fmt --check`,
 `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked`.

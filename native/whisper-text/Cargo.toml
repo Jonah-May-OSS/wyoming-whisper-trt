@@ -5,6 +5,9 @@ edition = "2021"
 license = "MIT"
 publish = false
 
+[dependencies]
+unicode-general-category = "1"
+
 [build-dependencies]
 base64 = "0.22"
 
