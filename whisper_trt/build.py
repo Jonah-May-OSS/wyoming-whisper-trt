@@ -96,6 +96,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (ImportError, OSError, RuntimeError, ValueError) as err:
         _LOG.error("Whisper engine build failed: %s", err)
         return 1
+    # Keep the working engine even if this GPU only supports runtime JIT.
+    try:
+        from .gpu_mel import prepare_mel_cache
+
+        prepare_mel_cache(args.data_dir)
+    except Exception as err:
+        _LOG.warning("Mel kernel preparation unavailable, server will retry: %s", err)
     return 0
 
 

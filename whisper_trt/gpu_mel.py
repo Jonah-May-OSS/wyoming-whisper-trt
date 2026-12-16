@@ -245,10 +245,25 @@ def _load_library(image: bytes) -> Any:
     return _dcheck(driver.cuLibraryLoadData(image, None, None, 0, None, None, 0))
 
 
+def _cache_path(arch: int, cache_dir: Path) -> Path:
+    digest = hashlib.sha256(_SOURCE.encode()).hexdigest()[:16]
+    return cache_dir / f"whisper-mel-sm{arch}-{digest}.cubin"
+
+
+def prepare_mel_cache(cache_dir: Path) -> None:
+    """Compile once in the builder so a fresh server can skip loading NVRTC."""
+    major, minor = _compute_capability()
+    arch = major * 10 + minor
+    if _cache_path(arch, cache_dir).is_file():
+        return  # The server already validates the image and repairs bad entries.
+    library, source = _cached_image(arch, cache_dir)
+    _dcheck(driver.cuLibraryUnload(library))
+    logger.info("Prepared GPU mel kernels for sm%d (%s)", arch, source)
+
+
 def _cached_image(arch: int, cache_dir: Path | None) -> tuple[Any, str]:
     """Load the kernel library, from the on-disk cubin cache when possible."""
-    digest = hashlib.sha256(_SOURCE.encode()).hexdigest()[:16]
-    path = cache_dir / f"whisper-mel-sm{arch}-{digest}.cubin" if cache_dir else None
+    path = _cache_path(arch, cache_dir) if cache_dir else None
     if path is not None and path.is_file():
         try:
             return _load_library(path.read_bytes()), "cache"

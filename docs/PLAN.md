@@ -363,6 +363,10 @@ also measures the native GLaDOS inference floor.
   - [x] Port output token decoding. The Rust tables matched Python in 156,916
     cases. The standalone decoder used 2.32 MiB RSS for the lamp transcript.
     Loading the Python tokenizer added 28.65 MiB including prompt encoding.
+  - [x] Prepare GPU mel kernels in the builder. On the RTX 3050 a 16,160-byte
+    cubin kept NVRTC out of fresh inference processes. RSS fell from 323 to
+    278 MiB in an ABBA trial with the same base.en FP16 engine. All 120 timed
+    lamp transcripts matched, with block p50s of 16.03 to 16.05 ms.
   - [ ] Run mel, encoder, greedy decode and prompt encoding through a minimal
     Wyoming handler. Compare transcripts with `script/parity` before T3.
 - [ ] **T3 — Benchmark** both under the same clips/runs, ABAB order, and write the
