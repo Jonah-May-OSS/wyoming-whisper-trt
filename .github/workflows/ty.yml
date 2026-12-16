@@ -4,12 +4,18 @@ permissions:
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, closed]
     branches: [ main ]
   push:
     branches: [ main ]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   ty:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
