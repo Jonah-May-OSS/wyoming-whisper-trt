@@ -44,3 +44,19 @@ before switching defaults. With timing reuse, load time rose from 0.513 to
 three p99s fell. Repeat under controlled load before drawing conclusions
 about tail latency. The native server also passed 30 TCP requests, silence
 and two concurrent clients on the cold checkpoint with read-only storage.
+
+## Follow-up controls
+
+Reversing the experiment gave the same result. The 1.5.0 Python builder
+used the native cold timing cache to rebuild base.en. Its transcripts then
+matched the native cold build on all four fixtures, including the period.
+Comparing the two Python-built checkpoints reproduced the punctuation
+difference. Sharing timing data controlled this variation on the test GPU.
+
+Ten additional recordings from GLaDOS (five prompts, plain and streamed)
+matched the reference for both cold and seeded base.en builds. The prompts
+cover numbers, multiple sentences and an 11.5-second reminder. This is
+synthetic speech from one voice. Independent tiny.en FP16 builds also
+matched on the four original fixtures. Summed p50 was 12.2 ms for Python
+and 9.3 ms for Rust on that run. The synthetic clips and tiny.en check do
+not remove the cold base.en discrepancy.

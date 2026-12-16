@@ -583,7 +583,9 @@ as GLaDOS. Keep model export separate from deployment.
   [RTX 4080 validation](benchmarks/rust-builder.md) passed for a 1.5.0
   timing-cache upgrade, Python rollback, reuse and damage checks. A clean
   build added a period on one of four clips. Keep exact cold-build parity
-  open and retain the current deployment defaults.
+  open and retain the current deployment defaults. Both Python builds
+  reproduced the difference with different timings. All ten additional
+  GLaDOS recordings and the four tiny.en comparisons matched.
 - [ ] **T4 — Deployment.** Validate reproducible model delivery and both image
   architectures, CLI compatibility, CI and upgrade instructions. Compare
   against 1.5.0 before retiring the Python application or publishing 2.0.0.
