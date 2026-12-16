@@ -169,10 +169,14 @@ docker compose -f docker-compose-github-igpu.yaml up -d --build  # JetPack 6
 | `NO_SPEECH_THRESHOLD` | `0.6` | See [Silence hallucination suppression](#silence-hallucination-suppression). |
 | `SILENCE_THRESHOLD` | `0.005` | RMS floor for skipping near-silent audio; set to `0.0` to disable. Higher values can reject quiet speech. |
 
-Compose also accepts `GPU_ID` (default `0`) and the published image file accepts `TAG` (default `latest`). Every other server flag is
-set by appending arguments to the container command, which the entrypoint
-forwards — `--no-cuda-graphs`, `--no-prefill-engine`, `--initial-prompt`, `--max-workspace-mb`,
-`--streaming` and `--debug` have no environment variable of their own:
+Compose also accepts `GPU_ID` (default `0`) and the published image file accepts
+`TAG` (default `latest`). To limit the build workspace, append
+`--max-workspace-mb` and its value to the existing `engine-builder` command.
+Use the same value on the server if you specify it there. A server-only
+override can select a checkpoint the builder never created.
+
+Pass server flags such as `--no-cuda-graphs`, `--no-prefill-engine`,
+`--initial-prompt`, `--streaming` and `--debug` in the server command.
 
 ```yaml
     command: ["--debug", "--initial-prompt", "Living room, kitchen, hallway."]
