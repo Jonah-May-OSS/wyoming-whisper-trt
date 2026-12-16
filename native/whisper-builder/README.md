@@ -32,7 +32,30 @@ docker run --rm --gpus all -v whisper-native-cache:/data:ro \
     -p 127.0.0.1:10300:10300 whisper-serve --model base.en --data-dir /data
 ```
 
-For upgrades, mount the original cache read-only at `/old` and add
+## Upgrade an existing 1.5.0 checkpoint
+
+To preserve the exact TensorRT plans, stop writers and use a writable copy
+of the trusted 1.5.0 cache. Use the same GPU and TensorRT release. You can
+skip ONNX export and bundle transfer entirely. Select the actual checkpoint
+in the volume, supplying its model and precision explicitly.
+
+```sh
+docker run --rm --gpus all -v whisper-native-cache:/data \
+    --entrypoint sh whisper-prepare -ec '
+    set -- /data/base_en_trt_float16_kvgraph4_ws*.wtrt
+    test "$#" = 1 && test -f "$1"
+    exec whisper-builder --checkpoint "$1" --model base.en --compute-type float16'
+```
+
+The builder checks the GPU, runtime, model, precision, flags, engine set,
+positional metadata and archive CRCs before creating or repairing the mel
+kernel next to the checkpoint. It never rewrites the plans in this mode.
+Start the Rust server with the same read-only mount as above. If the GPU
+or TensorRT version changes, prepare fresh engines from the ONNX bundle.
+
+## Rebuild with existing timing data
+
+For a new build, mount the original cache read-only at `/old` and add
 `--timing-cache /old/timing_sm89_trt11.5.0.63.cache` to preparation, using
 the actual filename for the same GPU and TensorRT version. The builder
 looks for the legacy file in the output directory by default. It writes

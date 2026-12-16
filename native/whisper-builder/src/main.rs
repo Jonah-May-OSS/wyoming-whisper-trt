@@ -11,14 +11,21 @@ use tempfile::NamedTempFile;
 use whisper_builder::{Bundle, Engine, Target};
 
 #[derive(Parser)]
-#[command(about = "Compile a verified Whisper ONNX bundle on CUDA device zero")]
+#[command(about = "Prepare Whisper engines or verify an existing checkpoint on CUDA device zero")]
 struct Args {
     /// Read-only directory containing the exported manifest.json and graphs.
-    #[arg(long)]
-    bundle: PathBuf,
+    #[arg(
+        long,
+        required_unless_present = "checkpoint",
+        conflicts_with = "checkpoint"
+    )]
+    bundle: Option<PathBuf>,
+    /// Verify existing plans and prepare the mel kernel beside them, without rebuilding.
+    #[arg(long, requires_all = ["model", "compute_type"], conflicts_with_all = ["data_dir","timing_cache","max_workspace_mb"])]
+    checkpoint: Option<PathBuf>,
     /// Shared writable directory for the checkpoint, timing cache and mel kernel.
-    #[arg(long)]
-    data_dir: PathBuf,
+    #[arg(long, required_unless_present = "checkpoint")]
+    data_dir: Option<PathBuf>,
     /// Read an initial timing cache from this path if no native timings exist.
     #[arg(long)]
     timing_cache: Option<PathBuf>,
@@ -170,7 +177,30 @@ fn compile(
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let spec = Bundle::load(&args.bundle).context("checking the ONNX bundle")?;
+    if let Some(path) = args.checkpoint {
+        let path = path
+            .canonicalize()
+            .context("resolving the existing checkpoint")?;
+        let target = device()?;
+        target.verify_existing(
+            &path,
+            args.model.as_deref().context("missing --model")?,
+            args.compute_type
+                .as_deref()
+                .context("missing --compute-type")?,
+        )?;
+        whisper_mel::prepare(
+            path.parent().context("missing checkpoint directory")?,
+            target.sm,
+        )
+        .context("preparing the CUDA mel kernel")?;
+        eprintln!("Reusing verified engines from {}", path.display());
+        println!("{}", path.display());
+        return Ok(());
+    }
+    let bundle = args.bundle.context("missing --bundle")?;
+    let data_dir = args.data_dir.context("missing --data-dir")?;
+    let spec = Bundle::load(&bundle).context("checking the ONNX bundle")?;
     for (field, requested) in [("model", args.model), ("compute_type", args.compute_type)] {
         if let Some(expected) = requested {
             ensure!(
@@ -187,12 +217,12 @@ fn main() -> Result<()> {
     let workspace = usize::try_from(mb)?
         .checked_mul(1 << 20)
         .context("workspace overflow")?;
-    fs::create_dir_all(&args.data_dir)?;
-    let dest = args.data_dir.join(spec.filename(&target, mb));
+    fs::create_dir_all(&data_dir)?;
+    let dest = data_dir.join(spec.filename(&target, mb));
     let timing = dest.with_extension("timing");
-    spec.prepare(&args.bundle, &dest, &target, mb, |_, engine, out| {
+    spec.prepare(&bundle, &dest, &target, mb, |_, engine, out| {
         compile(
-            &args.bundle.join(&engine.onnx),
+            &bundle.join(&engine.onnx),
             engine,
             workspace,
             &timing,
@@ -200,7 +230,7 @@ fn main() -> Result<()> {
             out,
         )
     })?;
-    whisper_mel::prepare(&args.data_dir, target.sm).context("preparing the CUDA mel kernel")?;
+    whisper_mel::prepare(&data_dir, target.sm).context("preparing the CUDA mel kernel")?;
     println!("{}", dest.display());
     Ok(())
 }

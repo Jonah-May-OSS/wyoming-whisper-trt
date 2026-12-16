@@ -586,6 +586,10 @@ as GLaDOS. Keep model export separate from deployment.
   open and retain the current deployment defaults. Both Python builds
   reproduced the difference with different timings. All ten additional
   GLaDOS recordings and the four tiny.en comparisons matched.
+  - [x] Upgrade a 1.5.0 checkpoint without re-export or compilation of plans.
+    The native builder prepared the mel kernel in 420 ms, kept the archive
+    byte-identical and rejected a corrupt plan before writing. All 240
+    reference comparisons and 30 read-only Wyoming requests passed.
 - [ ] **T4 — Deployment.** Validate reproducible model delivery and both image
   architectures, CLI compatibility, CI and upgrade instructions. Compare
   against 1.5.0 before retiring the Python application or publishing 2.0.0.

@@ -50,6 +50,48 @@ pub struct Target {
 }
 
 impl Target {
+    /// Validate a trusted, immutable version 1 archive before adding a mel kernel.
+    /// Neither the ONNX bundle nor the original builder timing data is required.
+    pub fn verify_existing(&self, path: &Path, model: &str, compute: &str) -> Result<()> {
+        // SAFETY: as for native cache reuse, published plans must never change in place.
+        let checkpoint = unsafe { Checkpoint::open(path)? };
+        let m = checkpoint.manifest();
+        for (field, expected) in [
+            ("model", model),
+            ("compute_type", compute),
+            ("decoder_mode", "kv_graph"),
+            ("gpu_name", self.gpu.as_str()),
+            ("tensorrt_version", self.version.as_str()),
+            ("gpu_arch", &format!("sm{}", self.sm)),
+        ] {
+            ensure!(
+                m.meta.get(field).and_then(Value::as_str) == Some(expected),
+                "checkpoint does not match {field}={expected}"
+            );
+        }
+        let flags = m
+            .meta
+            .get("builder_flags")
+            .and_then(Value::as_array)
+            .context("missing builder flags")?;
+        for flag in ["VERSION_COMPATIBLE", "EXCLUDE_LEAN_RUNTIME"] {
+            ensure!(flags.iter().any(|f| f == flag), "missing {flag}");
+        }
+        let dims = m.meta.get("dims").context("missing dimensions")?;
+        let pos = m.arrays.get(POS).context("missing positional embedding")?;
+        ensure!(
+            matches!(compute, "float16" | "float32" | "int8")
+                && !model.is_empty()
+                && pos.dtype == "<f4"
+                && pos.shape.len() == 2
+                && !pos.shape.contains(&0)
+                && dims["n_audio_ctx"] == pos.shape[0]
+                && dims["n_audio_state"] == pos.shape[1],
+            "incompatible Whisper checkpoint"
+        );
+        verify_plans(&checkpoint)
+    }
+
     /// A native cache accumulates timings across partitions. Seed it once
     /// from the reference builder without modifying the shared legacy file.
     pub fn timings(&self, native: &Path, seed: Option<&Path>) -> Result<Vec<u8>> {
@@ -366,10 +408,17 @@ impl Bundle {
 fn verify(path: &Path, meta: &Value) -> Result<()> {
     // SAFETY: writers publish by replacing the file, never mutate a mapped inode.
     let checkpoint = unsafe { Checkpoint::open(path)? };
+    ensure!(
+        checkpoint.manifest().meta == *meta.as_object().context("invalid metadata")?,
+        "incompatible checkpoint identity"
+    );
+    verify_plans(&checkpoint)
+}
+
+fn verify_plans(checkpoint: &Checkpoint<'_>) -> Result<()> {
     let m = checkpoint.manifest();
     ensure!(
-        m.meta == *meta.as_object().context("invalid metadata")?
-            && m.engines.len() == ENGINES.len()
+        m.engines.len() == ENGINES.len()
             && ENGINES
                 .iter()
                 .all(|name| m.engines.get(*name).is_some_and(|e| e.size > 0))

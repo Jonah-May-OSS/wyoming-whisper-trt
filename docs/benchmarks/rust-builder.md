@@ -60,3 +60,19 @@ synthetic speech from one voice. Independent tiny.en FP16 builds also
 matched on the four original fixtures. Summed p50 was 12.2 ms for Python
 and 9.3 ms for Rust on that run. The synthetic clips and tiny.en check do
 not remove the cold base.en discrepancy.
+
+## Upgrade without an engine rebuild
+
+On the RTX 4080, the released 1.5.0 builder made a fresh base.en FP16
+checkpoint. The [native builder](../../native/whisper-builder/README.md#upgrade-an-existing-150-checkpoint)
+used only that volume and the GPU, with no bundle mounted. The first run
+took 420 ms and the repeat took 257 ms. The archive SHA-256 was identical
+before and after. A wrong model and a separate copy with damaged cross-KV
+bytes failed before creating a kernel.
+
+The four fixtures matched across 240 timed comparisons. The sum of p50s
+fell from 44.4 to 37.2 ms, process RSS from 300 to 256 MiB and load time
+rose from 0.742 to 0.838 s. Compare only within the same run because host
+load varied. The read-only server passed 30 Wyoming requests, silence
+and two simultaneous clients. This route preserves the original tactics
+and needs no separate ONNX download.

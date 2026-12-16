@@ -126,6 +126,16 @@ fn publishes_reuses_and_repairs_crc_damage() -> Result<()> {
         panic!("recompiled valid cache")
     })?;
     let mut bytes = fs::read(&dest)?;
+    gpu.verify_existing(&dest, "base.en", "float16")?;
+    assert!(gpu.verify_existing(&dest, "tiny.en", "float16").is_err());
+    assert!(gpu.verify_existing(&dest, "base.en", "float32").is_err());
+    let other = Target {
+        sm: 86,
+        gpu: gpu.gpu.clone(),
+        version: gpu.version.clone(),
+    };
+    assert!(other.verify_existing(&dest, "base.en", "float16").is_err());
+    assert_eq!(fs::read(&dest)?, bytes);
     let ck = wtrt::Checkpoint::from_bytes(&bytes)?;
     assert_eq!(
         ck.engine_bytes("audio_encoder")?,
@@ -144,6 +154,7 @@ fn publishes_reuses_and_repairs_crc_damage() -> Result<()> {
     let offset = bytes.windows(11).position(|w| w == b"serialized-").unwrap();
     bytes[offset] ^= 1;
     fs::write(&dest, &bytes)?;
+    assert!(gpu.verify_existing(&dest, "base.en", "float16").is_err());
     assert!(bundle
         .prepare(dir, &dest, &gpu, 1024, |name, e, w| {
             anyhow::ensure!(name != "prefill", "simulated failure");
