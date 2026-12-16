@@ -384,6 +384,11 @@ also measures the native GLaDOS inference floor.
 
 ### Close recap
 
+Closed 2026-12-16 after all ten checks passed on #1198. Rust matched the
+reference transcripts, reduced steady RSS by 20% and cut median Wyoming
+latency by 7.9% on the RTX 3050. Proceed with Rust for both services.
+The comparison covers two base models and a limited speech corpus.
+
 ---
 
 ## Phase 4: Lean runtime + version-compatible engines
@@ -551,6 +556,25 @@ Revisit the split when a Jetson is available for on-device checks.
 ### Close recap
 
 ---
+
+## Phase 7: Production Rust images for 2.0.0
+
+Keep the 1.5.0 pair available for rollback. Use the same Wyoming wire crate
+as GLaDOS. Keep model export separate from deployment.
+
+- [ ] **T1 — Server.** Resolve prepared checkpoints from deployment settings,
+  validate the requested engine before binding and serve from a read-only
+  cache. Check startup failures, real Wyoming speech, parity and image contents.
+- [ ] **T2 — Offline export.** Stage the four graphs, external weights,
+  positional array and build metadata with checksums. Check the bundle against
+  the reference export, including dynamic shapes and builder flags.
+- [ ] **T3 — Native preparation.** Compile staged graphs and the mel kernel on
+  the target GPU without Python. Check cold build, cache reuse, corruption
+  handling, Python rollback and native transcript parity. Measure artifact
+  bytes, peak memory, build time and latency before switching defaults.
+- [ ] **T4 — Deployment.** Validate reproducible model delivery and both image
+  architectures, CLI compatibility, CI and upgrade instructions. Compare
+  against 1.5.0 before retiring the Python application or publishing 2.0.0.
 
 ## Deferred
 
