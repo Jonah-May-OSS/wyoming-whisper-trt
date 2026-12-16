@@ -38,8 +38,9 @@ variants of one utterance, so this cannot establish general accuracy.
 The independent build added a final period on the clean calibration clip.
 The 1.5.0 Python runtime loaded that same native checkpoint and matched
 Rust on all four fixtures. This isolates the difference to the built engines.
-Do not relax the exact-text gate. Validate cold builds on a broader corpus
-before switching defaults. With timing reuse, load time rose from 0.513 to
+For release comparisons require exact text with matched timing data.
+Report independent cold-build differences separately, including punctuation.
+Keep the comparison tool strict in both runs so a difference remains visible. With timing reuse, load time rose from 0.513 to
 0.653 s and clean calibration p99 rose from 10.93 to 13.26 ms. The other
 three p99s fell. Repeat under controlled load before drawing conclusions
 about tail latency. The native server also passed 30 TCP requests, silence

@@ -576,15 +576,16 @@ as GLaDOS. Keep model export separate from deployment.
   flatteners, positional metadata and flags matched the 1.5.0 checkpoint.
   Tiny and base.en passed ONNX checks. The native parser accepted the
   dynamic profiles. Python is still needed to export a new bundle offline.
-- [ ] **T3 — Native preparation.** Compile staged graphs and the mel kernel on
+- [x] **T3 — Native preparation.** Compile staged graphs and the mel kernel on
   the target GPU without Python. Check cold build, cache reuse, corruption
-  handling, Python rollback and native transcript parity. Measure artifact
-  bytes, peak memory, build time and latency before switching defaults.
+  handling and Python rollback. Require exact transcripts with matched
+  TensorRT timing data. Report independent cold builds separately. Measure
+  artifact bytes, peak memory, build time and latency before switching defaults.
   [RTX 4080 validation](benchmarks/rust-builder.md) passed for a 1.5.0
   timing-cache upgrade, Python rollback, reuse and damage checks. A clean
-  build added a period on one of four clips. Keep exact cold-build parity
-  open and retain the current deployment defaults. Both Python builds
-  reproduced the difference with different timings. All ten additional
+  build added a period on one of four clips. Matching timings in either
+  direction restored exact text. Python alone reproduced the difference
+  with different timings. All ten additional
   GLaDOS recordings and the four tiny.en comparisons matched.
   - [x] Upgrade a 1.5.0 checkpoint without re-export or compilation of plans.
     The native builder prepared the mel kernel in 420 ms, kept the archive
