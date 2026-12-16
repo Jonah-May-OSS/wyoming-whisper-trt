@@ -1,17 +1,25 @@
-//! Decode Whisper output tokens without building a BPE encoder.
+//! Whisper output decoding and initial-prompt encoding with static rank tables.
+mod bpe;
+mod languages;
+mod tokenizer;
+pub use tokenizer::Tokenizer;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Vocabulary {
     offsets: &'static [u8],
     bytes: &'static [u8],
+    index: &'static [u8],
 }
 
 pub const ENGLISH: Vocabulary = Vocabulary {
     offsets: include_bytes!(concat!(env!("OUT_DIR"), "/gpt2.offsets")),
     bytes: include_bytes!(concat!(env!("OUT_DIR"), "/gpt2.bytes")),
+    index: include_bytes!(concat!(env!("OUT_DIR"), "/gpt2.index")),
 };
 pub const MULTILINGUAL: Vocabulary = Vocabulary {
     offsets: include_bytes!(concat!(env!("OUT_DIR"), "/multilingual.offsets")),
     bytes: include_bytes!(concat!(env!("OUT_DIR"), "/multilingual.bytes")),
+    index: include_bytes!(concat!(env!("OUT_DIR"), "/multilingual.index")),
 };
 
 impl Vocabulary {

@@ -39,6 +39,11 @@ jobs:
               cargo test --locked
             )
           done
+      - name: Compile and test the native lean server
+        run: |
+          docker buildx build -f native/whisper-server/Dockerfile --target tests --output type=cacheonly .
+          docker build -f native/whisper-server/Dockerfile --target runtime -t whisper-native:ci .
+          docker run --rm whisper-native:ci --help
 
   # The fast gate: the whole suite minus the GPU-marked tests, on a hosted
   # runner, against the pinned requirements. Fails the PR before the expensive
