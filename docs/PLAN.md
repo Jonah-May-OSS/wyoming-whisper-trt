@@ -629,6 +629,11 @@ INT8 export, simple decoding and graph-free inference.
   reuse, speech, silence and concurrent clients. The [cutover check](benchmarks/rust-builder.md#native-cutover-check)
   records a tiny.en recognition error also reproduced on 1.5.0.
   Other models require a compatible checkpoint or staged bundle.
+  The default multilingual base Compose deployment passed the command,
+  silence and two-client smoke test on the same GPU.
+- [x] **Validate incoming Wyoming JSON.** Reject duplicate header or
+  detached-data keys and trailing objects. All ten shared wire tests passed,
+  including the existing inline and detached data merge behavior.
 
 ## Deferred
 
