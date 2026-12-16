@@ -1,35 +1,31 @@
 # syntax=docker/dockerfile:1
 
-# ===========================================================================
-# Builder stage: full NGC TensorRT image (Python + build toolchain + the CUDA
-# devel toolkit). Creates the venv and installs requirements + torch2trt.
-# The build CLI writes engine checkpoints to the shared data volume.
-# ===========================================================================
-FROM nvcr.io/nvidia/tensorrt:26.11-py3 AS builder
+# The pinned wheels provide CUDA and TensorRT. Both dGPU images can share
+# Ubuntu and Python without installing the NVIDIA development toolkit.
+FROM ubuntu:24.04 AS gpu-base
 
-WORKDIR /usr/src/wyoming-whisper-trt
-
-# Copy the checked-out source (including the torch2trt submodule) from the
-# build context instead of cloning at build time. Cloning pulled the default
-# branch at build time — unpinned and ignoring the exact ref being built; COPY
-# makes the image reproducible and match the source under build.
-COPY . /usr/src/wyoming-whisper-trt
-
-# Build the venv (installs requirements + torch2trt). torch bundles its own
-# CUDA/cuDNN wheels and tensorrt is a pip wheel, so the resulting venv is
-# self-contained w.r.t. CUDA/TensorRT — nothing links back to the base's
-# /usr/local/cuda toolkit at runtime.
-# Make apt resilient to a stalled mirror connection: without a timeout apt can
-# hang indefinitely on a half-open fetch (observed wedging a multi-hour build);
-# retries + a 30s timeout make it fail fast and recover instead.
 ARG UBUNTU_MIRROR=archive.ubuntu.com
 RUN sed -i "s|http://archive.ubuntu.com/ubuntu|http://$UBUNTU_MIRROR/ubuntu|g" /etc/apt/sources.list.d/ubuntu.sources \
     && printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' > /etc/apt/apt.conf.d/99network-resilience \
     && apt-get update && apt-get install -y --no-install-recommends \
         python3-venv \
-        git \
-    && chmod +x ./script/setup \
-    && ./script/setup \
+        libgomp1 \
+        ca-certificates \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# The NVIDIA container runtime injects the driver and GPU devices.
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+WORKDIR /usr/src/wyoming-whisper-trt
+
+FROM gpu-base AS builder
+
+# Keep installation independent of changes to the application and tests.
+COPY requirements.txt ./
+COPY script/setup ./script/setup
+COPY torch2trt/ ./torch2trt/
+RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked PIP_DEFAULT_TIMEOUT=90 python3 script/setup \
     # torch and openai-whisper both pull in triton (~1 GB), but only
     # torch.compile/inductor and whisper's word-timestamp kernels
     # (whisper.timing) use it, and this server uses neither: inference runs
@@ -50,33 +46,17 @@ RUN sed -i "s|http://archive.ubuntu.com/ubuntu|http://$UBUNTU_MIRROR/ubuntu|g" /
              .venv/lib/python3*/site-packages/nvidia/nvshmem/lib/libnvshmem_device.a \
     # Trim caches and build leftovers from the builder image.
     && find /usr/src/wyoming-whisper-trt/.venv -type d -name __pycache__ -prune -exec rm -rf {} + \
-    && rm -rf /root/.cache/pip /usr/src/wyoming-whisper-trt/.git \
-    && apt-get clean && rm -rf /var/lib/apt/lists/*
+    && rm -rf torch2trt/build torch2trt/dist
+
+COPY whisper_trt/ ./whisper_trt/
+RUN .venv/bin/python -c 'import torch, tensorrt, torch2trt, whisper_trt.model'
 
 ENTRYPOINT [".venv/bin/python", "-m", "whisper_trt.build"]
 CMD []
 
-# ===========================================================================
-# Wyoming sends PCM directly. The file decoder (ffmpeg) is only needed
-# by offline scripts, which are not part of the serving image.
-# ===========================================================================
-FROM ubuntu:24.04 AS runtime
+FROM gpu-base AS runtime
 
-ARG UBUNTU_MIRROR=archive.ubuntu.com
-RUN sed -i "s|http://archive.ubuntu.com/ubuntu|http://$UBUNTU_MIRROR/ubuntu|g" /etc/apt/sources.list.d/ubuntu.sources \
-    && printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' > /etc/apt/apt.conf.d/99network-resilience \
-    && apt-get update && apt-get install -y --no-install-recommends \
-        python3-venv \
-        libgomp1 \
-        ca-certificates \
-    && apt-get clean && rm -rf /var/lib/apt/lists/*
-
-# The NVIDIA container runtime injects the driver and GPU devices.
-ENV NVIDIA_VISIBLE_DEVICES=all \
-    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
-    WHISPER_TRT_RUNTIME_ONLY=true
-
-WORKDIR /usr/src/wyoming-whisper-trt
+ENV WHISPER_TRT_RUNTIME_ONLY=true
 
 COPY requirements-runtime.txt ./
 RUN python3 -m venv .venv \

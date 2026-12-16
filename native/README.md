@@ -51,6 +51,28 @@ The stripped Rust example used 2.32 MiB RSS decoding the same IDs and
 measurements compare an incremental full tokenizer with a standalone
 decoder. A full server still needs prompt encoding and GPU execution.
 
+### System RAM and GPU memory
+
+On glados-02, after eight Wyoming requests per released server, Linux
+`/proc/1/smaps_rollup` showed the following MiB. Anonymous memory includes
+the native heap. Clean pages can often be reclaimed under pressure.
+GPU driver mappings can count toward RSS. Do not add RSS to VRAM to
+estimate physical system RAM use.
+
+| Server | RSS | Anonymous | Shared and private clean |
+| --- | ---: | ---: | ---: |
+| Whisper 1.5.0, base.en, first mel compile | 344.7 | 163.3 | 152.2 |
+| GLaDOS 2.3.0, p2 | 1235.6 | 790.2 | 403.6 |
+
+In a separate GLaDOS Python probe, cumulative RSS rose to 50 MiB after
+importing ORT, 143 MiB with a CUDA context, 285 MiB after loading TensorRT
+and 451 MiB after loading cuBLASLt. Preparing the session and warming the
+voice took it to 1344 MiB. After allocator trimming it settled at 1228 MiB.
+These are order-dependent observations. Loading the session initializes
+multiple providers. The difference cannot be attributed to any one library.
+The [native replay](https://github.com/Jonah-May-OSS/wyoming-glados/blob/66c5d0fc84f1c125f00b31902dafd3370ad7c056/docs/language-evaluation.md)
+also kept ORT and measured 1223 MiB under Rust.
+
 ## Builder experiment
 
 The published amd64 builder manifest totals 11.62 GB compressed. Its
@@ -69,8 +91,13 @@ lean server read the new checkpoint. Both builds returned the same lamp
 transcript on all 30 timed runs after five warmups (16.38 ms original,
 16.20 ms experimental in-process p50). One clip and one GPU cannot establish
 a latency improvement or general parity. This tests execution only. The
-experiment still pulled the original builder. Measure a separately packaged
-image on both architectures before claiming a pull-size reduction.
+experiment still pulled the original builder. A separate Linux amd64 build using the release workflow's zstd level 3
+settings measured 4.70 GB compressed for the builder and 154 MB for the
+server (`docker image ls --tree`, content size). The RTX 4080 built the
+engines and mel kernel from scratch, then reused the checkpoint. The lean
+runtime loaded them read-only and returned the expected lamp transcript
+for all 30 timed runs after five warmups. NVRTC was absent from its maps.
+ARM64 packaging and additional models remain unverified.
 
 For a torch-free target builder, first test exporting the final ONNX graphs
 once per model and precision. Include external weights, positional data,

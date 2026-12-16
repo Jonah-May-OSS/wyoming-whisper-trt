@@ -367,6 +367,9 @@ also measures the native GLaDOS inference floor.
     cubin kept NVRTC out of fresh inference processes. RSS fell from 323 to
     278 MiB in an ABBA trial with the same base.en FP16 engine. All 120 timed
     lamp transcripts matched, with block p50s of 16.03 to 16.05 ms.
+  - [x] Share the Ubuntu base between builder and server. The amd64 builder
+    fell from 11.62 GB to 4.70 GB compressed. Cold build, cache reuse and
+    read-only inference passed on the RTX 4080. ARM64 remains unmeasured.
   - [ ] Run mel, encoder, greedy decode and prompt encoding through a minimal
     Wyoming handler. Compare transcripts with `script/parity` before T3.
 - [ ] **T3 — Benchmark** both under the same clips/runs, ABAB order, and write the
