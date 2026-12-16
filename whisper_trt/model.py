@@ -45,16 +45,20 @@ import torch
 import whisper.audio
 from torch import nn
 from whisper import load_model
-from whisper.model import LayerNorm, Tensor, disable_sdpa
+from whisper.model import disable_sdpa
 
 import torch2trt
 
 from . import device
 from .__version__ import __version__
-from ._decoder import (
-    CrossKVProjector,
-    FusedGraphDecoderStep,
-    FusedPrefillDecoder,
+from ._engine_graphs import (
+    ENGINE_BUILDER_FLAGS,
+    POSITIONAL_EMBEDDING,
+    EngineGraph,
+    audio_encoder_graph,
+    cross_kv_graph,
+    decoder_step_graph,
+    prefill_graph,
 )
 from .cache import get_cache_dir
 from .ckpt import write_checkpoint
@@ -120,11 +124,6 @@ def _accepts_keyword(func: Callable[..., Any], name: str) -> bool:
         return name in inspect.signature(func).parameters
     except (TypeError, ValueError):  # builtins without a signature
         return False
-
-
-# Engines are version-compatible and leave the lean runtime out, so the serving
-# image can run them with ``tensorrt-lean`` instead of the full TensorRT wheel.
-ENGINE_BUILDER_FLAGS: tuple[str, ...] = ("VERSION_COMPATIBLE", "EXCLUDE_LEAN_RUNTIME")
 
 
 def engine_builder_flags() -> tuple[str, ...]:
@@ -213,10 +212,6 @@ def _reclaim_memory() -> None:
         torch.cuda.empty_cache()
     device.trim_host_heap()
 
-
-# The audio encoder's positional embedding, the one non-engine tensor a
-# checkpoint carries (the decoder's tables live inside its engines).
-_POS_EMBED_ARRAY = "audio_encoder.positional_embedding"
 
 # Suffix of a checkpoint being written. Cache discovery matches names ending in
 # the checkpoint extension only, so these are never mistaken for an engine.
@@ -399,35 +394,6 @@ def _encoder_int8_calib_dataset(
     return dataset
 
 
-class _AudioEncoderEngine(nn.Module):
-    """Torch module form of the Whisper audio encoder used for TRT conversion."""
-
-    def __init__(
-        self, conv1: nn.Conv1d, conv2: nn.Conv1d, blocks: Any, ln_post: LayerNorm
-    ) -> None:
-        super().__init__()
-        self.conv1 = conv1
-        self.conv2 = conv2
-        self.blocks = blocks
-        self.ln_post = ln_post
-        self._gelu = nn.GELU()
-
-    @torch.no_grad()
-    def forward(self, x: Tensor, positional_embedding: Tensor) -> Tensor:
-        """Run one forward pass through the audio encoder backbone."""
-        x = self._gelu(self.conv1(x))
-        x = self._gelu(self.conv2(x))
-        x = x.permute(0, 2, 1)
-        x = (x + positional_embedding).to(x.dtype)
-        for block in cast(list[Any], self.blocks):
-            x = block(x)
-        return self.ln_post(x)
-
-    def summary(self) -> str:
-        """Return a short human-readable component summary."""
-        return "Audio encoder conversion module"
-
-
 class EngineBuilder(BuildSettings):
     """Factory for building TensorRT-backed Whisper checkpoints.
 
@@ -487,193 +453,91 @@ class EngineBuilder(BuildSettings):
         """
         return cls.fp16_mode or cls.quant_mode == "int8"
 
+    def _convert_graph(
+        self,
+        graph: EngineGraph,
+        *,
+        fp16_mode: bool,
+        int8_mode: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        # The ONNX export traces Whisper's manual attention, without SDPA.
+        with disable_sdpa():
+            return _torch2trt_convert(
+                graph.module,
+                graph.inputs,
+                cache_dir=self.cache_dir,
+                use_onnx=True,
+                input_names=graph.input_names,
+                output_names=graph.output_names,
+                min_shapes=graph.min_shapes,
+                opt_shapes=graph.opt_shapes,
+                max_shapes=graph.max_shapes,
+                builder_optimization_level=graph.optimization_level,
+                max_workspace_size=self._effective_workspace(),
+                fp16_mode=fp16_mode,
+                int8_mode=int8_mode,
+                log_level=_trt_log_level(self.verbose),
+                **kwargs,
+            )
+
     @torch.no_grad()
     def build_cross_kv_engine(self) -> Any:
         """Build the engine that projects encoder features to cross K/V once."""
-        dims = self.base.dims
-        module = CrossKVProjector(self.base.decoder.blocks)
-        xa = torch.randn(1, dims.n_audio_ctx, dims.n_audio_state).cuda()
-        # disable_sdpa is unnecessary here (no attention is computed) but keeps
-        # the trace on whisper's plain Linear projections.
-        with disable_sdpa():
-            return _torch2trt_convert(
-                module,
-                [xa],
-                cache_dir=self.cache_dir,
-                use_onnx=True,
-                int8_mode=False,
-                input_names=["xa"],
-                output_names=["cross_kv"],
-                max_workspace_size=self._effective_workspace(),
-                fp16_mode=self._decoder_fp16(),
-                log_level=_trt_log_level(self.verbose),
-            )
+        return self._convert_graph(
+            cross_kv_graph(self.base), fp16_mode=self._decoder_fp16()
+        )
 
     @torch.no_grad()
     def build_prefill_engine(self) -> Any:
-        """Build the prompt-prefill engine: token ids in, first token out.
-
-        Runs :class:`FusedPrefillDecoder`. The prompt length (axis 1 of
-        ``tokens``, axis 3 of the emitted cache) is dynamic from 1 to
-        ``n_text_ctx``.
-        """
-        dims = self.base.dims
-        n_text_ctx = dims.n_text_ctx
-        module = FusedPrefillDecoder(
-            self.base.decoder, dims.n_text_head, n_text_ctx
-        ).cuda()
-
-        n_layers = dims.n_text_layer
-        n_state = dims.n_text_state
-        n_audio_ctx = dims.n_audio_ctx
-        opt_len = max(2, min(8, n_text_ctx // 16))
-
-        tokens = torch.zeros(1, opt_len, dtype=torch.long).cuda()
-        cross_kv = torch.randn(2, n_layers, 1, n_audio_ctx, n_state).cuda()
-
-        with disable_sdpa():
-            return _torch2trt_convert(
-                module,
-                [tokens, cross_kv],
-                cache_dir=self.cache_dir,
-                use_onnx=True,
-                int8_mode=False,
-                min_shapes=[(1, 1), (2, n_layers, 1, n_audio_ctx, n_state)],
-                opt_shapes=[(1, opt_len), (2, n_layers, 1, n_audio_ctx, n_state)],
-                max_shapes=[(1, n_text_ctx), (2, n_layers, 1, n_audio_ctx, n_state)],
-                # Prefill runs once per prompt. Limit its tactic search while
-                # keeping the default search for the repeated decoder step.
-                builder_optimization_level=2,
-                input_names=["tokens", "cross_kv"],
-                output_names=["next_token", "self_kv", "logits", "sot_logits"],
-                max_workspace_size=self._effective_workspace(),
-                fp16_mode=self._decoder_fp16(),
-                log_level=_trt_log_level(self.verbose),
-            )
+        """Build the prompt-prefill engine with a dynamic prompt length."""
+        return self._convert_graph(
+            prefill_graph(self.base), fp16_mode=self._decoder_fp16()
+        )
 
     @torch.no_grad()
     def build_decoder_step_graph_engine(self) -> Any:
-        """Build the fixed-capacity, CUDA-graph-friendly decoder-step engine.
-
-        It declares no dynamic axis at all: the self-attention cache always arrives at its full capacity
-        (``n_text_ctx``) with the unwritten tail masked off, and only the new
-        token's K/V comes back. Constant shapes are what make the step
-        capturable -- a CUDA graph records shapes and addresses, so a cache
-        that grows by one each token would force a re-capture per token.
-
-        A single optimization profile with min == opt == max also lets
-        TensorRT specialise tactics for the one shape it will ever see.
-
-        The engine runs the whole step, token id to next token id (see
-        :class:`FusedGraphDecoderStep`), so the replayed graph around it is
-        only the engine, the cache scatter and the position/token update.
-        """
-        dims = self.base.dims
-        capacity = dims.n_text_ctx
-        module = FusedGraphDecoderStep(
-            self.base.decoder, dims.n_text_head, capacity
-        ).cuda()
-
-        n_layers = dims.n_text_layer
-        n_state = dims.n_text_state
-        n_audio_ctx = dims.n_audio_ctx
-
-        # Any in-range token and position will do; the position only decides
-        # which cache slots the derived mask leaves live.
-        token = torch.zeros(1, 1, dtype=torch.long).cuda()
-        pos = torch.tensor([3], dtype=torch.long).cuda()
-        self_kv = torch.randn(2, n_layers, 1, capacity, n_state).cuda()
-        cross_kv = torch.randn(2, n_layers, 1, n_audio_ctx, n_state).cuda()
-
-        with disable_sdpa():
-            return _torch2trt_convert(
-                module,
-                [token, pos, self_kv, cross_kv],
-                cache_dir=self.cache_dir,
-                use_onnx=True,
-                int8_mode=False,
-                input_names=["token", "pos", "self_kv", "cross_kv"],
-                output_names=["next_token", "new_self_kv", "logits"],
-                max_workspace_size=self._effective_workspace(),
-                fp16_mode=self._decoder_fp16(),
-                log_level=_trt_log_level(self.verbose),
-            )
+        """Build the fixed-capacity decoder step engine for CUDA graph replay."""
+        return self._convert_graph(
+            decoder_step_graph(self.base), fp16_mode=self._decoder_fp16()
+        )
 
     @torch.no_grad()
     def build_audio_encoder_engine(self) -> Any:
         """Build and return a TensorRT audio encoder engine."""
+        graph = audio_encoder_graph(self.base)
         dims = self.base.dims
-        encoder_module = _AudioEncoderEngine(
-            self.base.encoder.conv1,
-            self.base.encoder.conv2,
-            self.base.encoder.blocks,
-            self.base.encoder.ln_post,
-        )
-        n_frames = dims.n_audio_ctx * 2
-        x = torch.randn(1, dims.n_mels, n_frames).cuda()
-        positional_embedding = cast(
-            torch.Tensor,
-            self.base.encoder.positional_embedding,
-        )
-        if not positional_embedding.is_cuda:
-            positional_embedding = positional_embedding.cuda()
-        positional_embedding = positional_embedding.detach()
         int8_mode = self.quant_mode == "int8"
-        # Trace through whisper's manual-attention path (not SDPA) for the
-        # same reason as build_text_decoder_engine.
-        # Explicit quantization: torch2trt rewrites the exported ONNX graph with
-        # Q/DQ pairs calibrated on these mels, so the graph — not a builder flag
-        # TensorRT is free to ignore — is what makes the engine INT8. Real speech
-        # rather than the random trace input is what makes the ranges usable.
+        # Explicit quantization rewrites the exported ONNX graph with Q/DQ
+        # pairs calibrated on real speech. These ranges make the graph INT8.
         int8_calib_dataset = (
-            _encoder_int8_calib_dataset(dims.n_mels, n_frames, positional_embedding)
+            _encoder_int8_calib_dataset(
+                dims.n_mels, dims.n_audio_ctx * 2, graph.inputs[1]
+            )
             if int8_mode
             else None
         )
-        with disable_sdpa():
-            return _torch2trt_convert(
-                encoder_module,
-                [x, positional_embedding],
-                cache_dir=self.cache_dir,
-                use_onnx=True,
-                int8_mode=int8_mode,
-                int8_calib_dataset=int8_calib_dataset,
-                min_shapes=[(1, dims.n_mels, 1), (1, dims.n_audio_state)],
-                opt_shapes=[
-                    (1, dims.n_mels, n_frames),
-                    (dims.n_audio_ctx, dims.n_audio_state),
-                ],
-                max_shapes=[
-                    (1, dims.n_mels, n_frames),
-                    (dims.n_audio_ctx, dims.n_audio_state),
-                ],
-                input_names=["x", "positional_embedding"],
-                output_names=["output"],
-                max_workspace_size=self._effective_workspace(),
-                # Keep the residual adds and layer norms out of INT8. They
-                # carry the accumulated activations, whose outliers set an
-                # enormous per-tensor range -- the worst scale measured was
-                # 4.35, i.e. a span of ~553 squeezed into 256 levels -- and
-                # quantizing them is what destroys the encoder. Measured on
-                # base, encoder features against the FP16 engine:
-                #
-                #   quantize everything        cosine 0.61  -> "" / "music"
-                #   without Add + LayerNorm    cosine 0.98  -> correct text
-                #
-                # They cost nearly nothing to leave in FP16 (elementwise, not
-                # the compute), so the MatMuls carrying the INT8 win stay
-                # quantized. Conv adds ~0.001 and is left in.
-                #
-                # ModelOpt already keeps the attention BMMs out on its own
-                # (only weight-bearing MatMuls get Q/DQ), so they need no entry
-                # here -- and excluding them explicitly changes nothing.
-                int8_op_block_list=("Add", "LayerNormalization"),
-                # Everything left unquantized is cast to FP16 in the same
-                # quantizer pass, so an int8 encoder is INT8-where-quantized,
-                # FP16 elsewhere.
-                fp16_mode=self.fp16_mode or int8_mode,
-                log_level=_trt_log_level(self.verbose),
-            )
+        return self._convert_graph(
+            graph,
+            fp16_mode=self.fp16_mode or int8_mode,
+            int8_mode=int8_mode,
+            int8_calib_dataset=int8_calib_dataset,
+            # Keep the residual adds and layer norms out of INT8. They
+            # carry the accumulated activations, whose outliers set the
+            # enormous per-tensor range -- the worst scale measured was
+            # 4.35, i.e. a span of ~553 squeezed into 256 levels -- and
+            # quantizing them is what destroys the encoder. Measured on
+            # base, encoder features against the FP16 engine:
+            #
+            #   quantize everything        cosine 0.61  -> "" / "music"
+            #   without Add + LayerNorm    cosine 0.98  -> correct text
+            #
+            # They cost nearly nothing to leave in FP16 (elementwise), so
+            # the MatMuls carrying the INT8 win stay quantized. Conv adds
+            # ~0.001 and is left in. ModelOpt also keeps attention BMMs in
+            # FP16 by quantizing the weight-bearing MatMuls only.
+            int8_op_block_list=("Add", "LayerNormalization"),
+        )
 
     @torch.no_grad()
     def _build_decoder_engines(self) -> dict[str, Any]:
@@ -710,7 +574,7 @@ class EngineBuilder(BuildSettings):
             "builder_flags": list(engine_builder_flags()),
         }
         pos = cast(torch.Tensor, builder.base.encoder.positional_embedding)
-        arrays = {_POS_EMBED_ARRAY: pos.detach().cpu().numpy()}
+        arrays = {POSITIONAL_EMBEDDING: pos.detach().cpu().numpy()}
         engines = builder._build_decoder_engines()
         engines["audio_encoder"] = builder.build_audio_encoder_engine().state_dict()
         del builder, pos

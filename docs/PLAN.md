@@ -569,9 +569,13 @@ as GLaDOS. Keep model export separate from deployment.
   reference transcripts across four fixtures. Summed p50 fell 33.2 to 30.2 ms,
   RSS 308 to 264 MiB. Load rose 0.584 to 0.666 s and three fixture p99s rose.
   Missing cache failed before bind. The image scan and 30 TCP requests passed.
-- [ ] **T2 — Offline export.** Stage the four graphs, external weights,
+- [x] **T2 — Offline export.** Stage the four graphs, external weights,
   positional array and build metadata with checksums. Check the bundle against
   the reference export, including dynamic shapes and builder flags.
+  CPU export produced a 335 MiB base.en FP16 bundle. All four binding lists,
+  flatteners, positional metadata and flags matched the 1.5.0 checkpoint.
+  Tiny and base.en passed ONNX checks. The native parser accepted the
+  dynamic profiles. Python is still needed to export a new bundle offline.
 - [ ] **T3 — Native preparation.** Compile staged graphs and the mel kernel on
   the target GPU without Python. Check cold build, cache reuse, corruption
   handling, Python rollback and native transcript parity. Measure artifact
