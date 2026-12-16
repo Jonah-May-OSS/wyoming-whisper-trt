@@ -1,0 +1,12 @@
+[package]
+name = "whisper-mel"
+version = "2.0.0-dev"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+libloading = "0.8"
+sha2 = "0.10"
+tempfile = "3"

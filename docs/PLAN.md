@@ -565,7 +565,7 @@ as GLaDOS. Keep model export separate from deployment.
 - [x] **T1 — Server.** Resolve prepared checkpoints from deployment settings,
   validate the requested engine before binding and serve from a read-only
   cache. Check startup failures, real Wyoming speech, parity and image contents.
-  On an RTX 4080 the read-only base.en FP16 server matched all 120 timed
+  On an RTX 4080 the read-only base.en FP16 server matched all 240 timed
   reference transcripts across four fixtures. Summed p50 fell 33.2 to 30.2 ms,
   RSS 308 to 264 MiB. Load rose 0.584 to 0.666 s and three fixture p99s rose.
   Missing cache failed before bind. The image scan and 30 TCP requests passed.
@@ -580,6 +580,10 @@ as GLaDOS. Keep model export separate from deployment.
   the target GPU without Python. Check cold build, cache reuse, corruption
   handling, Python rollback and native transcript parity. Measure artifact
   bytes, peak memory, build time and latency before switching defaults.
+  [RTX 4080 validation](benchmarks/rust-builder.md) passed for a 1.5.0
+  timing-cache upgrade, Python rollback, reuse and damage checks. A clean
+  build added a period on one of four clips. Keep exact cold-build parity
+  open and retain the current deployment defaults.
 - [ ] **T4 — Deployment.** Validate reproducible model delivery and both image
   architectures, CLI compatibility, CI and upgrade instructions. Compare
   against 1.5.0 before retiring the Python application or publishing 2.0.0.
