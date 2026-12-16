@@ -111,9 +111,11 @@ nothing.
 ### Docker Compose (recommended)
 
 For discrete GPUs, the builder downloads Whisper weights and writes TensorRT
-engines to a named volume. The lean server starts when the builder exits
-successfully. Both containers use the same GPU. The first build can take several
-minutes. Later starts reuse matching engines.
+engines to a named volume. It also prepares the GPU mel kernels so a fresh
+server can skip loading the CUDA compiler. Missing or incompatible kernels
+fall back to the existing runtime compilation path. The lean server starts
+when the builder exits successfully. Both containers use the same GPU. The
+first build can take several minutes. Later starts reuse matching engines.
 
 From a checkout with the submodule initialized, build both images locally:
 

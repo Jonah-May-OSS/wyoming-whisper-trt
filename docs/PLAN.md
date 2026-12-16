@@ -360,7 +360,17 @@ also measures the native GLaDOS inference floor.
   - [x] Read version 1 checkpoints. The [Rust inspector](../native/README.md)
     verified all four engines and the positional array on glados-02. The
     base.en FP16 manifest matched Python on the 291 MiB artifact.
-  - [ ] Run mel, encoder, greedy decode and tokenization through a minimal
+  - [x] Port output token decoding. The Rust tables matched Python in 156,916
+    cases. The standalone decoder used 2.32 MiB RSS for the lamp transcript.
+    Loading the Python tokenizer added 28.65 MiB including prompt encoding.
+  - [x] Prepare GPU mel kernels in the builder. On the RTX 3050 a 16,160-byte
+    cubin kept NVRTC out of fresh inference processes. RSS fell from 323 to
+    278 MiB in an ABBA trial with the same base.en FP16 engine. All 120 timed
+    lamp transcripts matched, with block p50s of 16.03 to 16.05 ms.
+  - [x] Share the Ubuntu base between builder and server. The amd64 builder
+    fell from 11.62 GB to 4.70 GB compressed. Cold build, cache reuse and
+    read-only inference passed on the RTX 4080. ARM64 remains unmeasured.
+  - [ ] Run mel, encoder, greedy decode and prompt encoding through a minimal
     Wyoming handler. Compare transcripts with `script/parity` before T3.
 - [ ] **T3 — Benchmark** both under the same clips/runs, ABAB order, and write the
   comparison with a go/no-go recommendation.

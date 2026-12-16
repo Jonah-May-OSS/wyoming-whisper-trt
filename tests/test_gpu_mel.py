@@ -116,3 +116,19 @@ def test_finish_kernel_matches_the_engine_dtype() -> None:
     assert gpu_mel._finish_kernel(np.dtype(np.float16)) == b"mel_finish_f16"
     with pytest.raises(gpu_mel.GpuMelError, match="int8"):
         gpu_mel._finish_kernel(np.dtype(np.int8))
+
+
+def test_builder_prepares_once(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    compile_image = Mock(return_value=(b"kernel", "cubin"))
+    unload = Mock(return_value=(gpu_mel.driver.CUresult.CUDA_SUCCESS,))
+    monkeypatch.setattr(gpu_mel, "_compute_capability", lambda: (8, 6))
+    monkeypatch.setattr(gpu_mel, "_compile", compile_image)
+    monkeypatch.setattr(gpu_mel, "_load_library", lambda image: "library")
+    monkeypatch.setattr(gpu_mel.driver, "cuLibraryUnload", unload)
+    gpu_mel.prepare_mel_cache(tmp_path)
+    gpu_mel.prepare_mel_cache(tmp_path)
+    compile_image.assert_called_once_with(86)
+    unload.assert_called_once_with("library")
+    assert gpu_mel._cached_image(86, tmp_path) == ("library", "cache")
