@@ -503,19 +503,23 @@ pod RSS/VRAM recorded vs today.
 - [x] **T4 — CI** builds and pushes both images; README/DEPLOYMENT docs.
   Done. The release workflow builds and pushes both targets for linux/amd64 and
   linux/arm64 under matching release tags. README.md and DEPLOYMENT.md cover the
-  volume, GPU selection, first build and upgrades. Publication awaits a release.
-- [ ] **T5 — Roll out** to the lab k3s and measure image size, pull time, startup,
+  volume, GPU selection, first build and upgrades. Both images shipped in 1.5.0.
+- [x] **T5 — Roll out** to the lab k3s and measure image size, pull time, startup,
   RSS, VRAM, latency vs today.
-  On glados-02 (RTX 3050, base.en FP16), the compressed server went from 6.79 GB
-  to 195 MB, RSS from 2,559 to 350 MiB and VRAM from 596 to 450 MiB. Cold start
-  to listening fell from 137 to 108 s including the build. Reusing the engine
-  took 3 s and settled at 288 MiB RSS. The lamp clip matched 30/30 per run
-  (five warmups, Wyoming AudioStop to transcript p50 23.56 → 20.63 ms,
-  20.59 ms after restart). The separate builder was 12.58 GB. Local export,
-  SSH transfer and import took 24.9 s for the server and 1,039 s for the builder.
-  Registry pulls await the 1.5.0 images.
+  On glados-02 (RTX 3050, base.en FP16), 1.4.0 to 1.5.0 cut the compressed
+  server from 6.79 GB to 154 MB, RSS from 2,559 to 351 MiB and VRAM from 596
+  to 450 MiB. The lamp clip matched 30/30 after five warmups on each version.
+  Wyoming AudioStop to transcript p50 fell from 23.56 to 20.66 ms.
+  Server pulls took 130 s (retry) and 13 s. The separate 11.62 GB builder
+  pulled in 299 s. Cold startup including build took 137 and 190 s respectively.
+  Cluster interruptions affected the old pull and new startup, limiting comparison.
+  The earlier local split build restarted in 3 s with a cached engine.
 
 ### Close recap
+
+Phase 5 closed with the 1.5.0 dGPU images published and verified in the lab.
+The server is 97.7% smaller compressed. The first deployment still needs the
+builder and a shared volume. Jetson and language ports remain deferred.
 
 ---
 
