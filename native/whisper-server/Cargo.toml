@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
-libloading = "0.8"
+libloading = "0.9"
 hound = "3.5"
 libc = "0.2"
 memmap2 = "0.9"
@@ -17,7 +17,7 @@ serde = { version = "1", features = ["derive"] }
 whisper-text = { path = "../whisper-text" }
 wtrt = { path = "../wtrt" }
 wyoming-wire = { path = "../wyoming-wire" }
-zip = { version = "9.9", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 cc = "1"
