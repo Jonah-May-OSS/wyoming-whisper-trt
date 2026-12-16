@@ -108,6 +108,24 @@ nothing.
 
 ## Installation
 
+### Which deployment should I use?
+
+The released 1.5.0 pair below prepares engines on the GPU and serves them
+from a shared cache. The [2.0.0 Rust preview](native/whisper-builder/README.md)
+adds an offline ONNX export step. Its target builder and server run without
+Python. Use a separate cache for the preview and review the
+[parity results](docs/benchmarks/rust-builder.md) before testing.
+To try the [native Compose pair](docker-compose-native.yaml) on a separate
+port, run the following from the checkout. The initial image build downloads
+the weights. The builder runs offline on the target GPU.
+
+```sh
+MODEL=base.en WHISPER_PORT=10301 docker compose -f docker-compose-native.yaml up --build -d
+```
+
+See [native deployment](DEPLOYMENT.md#rust-preview) for upgrades, Kubernetes
+and rollback.
+
 ### Docker Compose (recommended)
 
 For discrete GPUs, the builder downloads Whisper weights and writes TensorRT

@@ -1,0 +1,58 @@
+# Opt-in Rust pair. Keep the 1.5.0 volume separate for rollback.
+name: whisper-native
+x-gpu: &gpu
+  resources:
+    reservations:
+      devices:
+        - driver: nvidia
+          device_ids: ["${GPU_ID:-0}"]
+          capabilities: [gpu]
+
+x-model: &model
+  MODEL: "${MODEL:-base}"
+  COMPUTE_TYPE: "${COMPUTE_TYPE:-float16}"
+
+services:
+  engine-builder:
+    build:
+      context: .
+      dockerfile: native/whisper-builder/Dockerfile
+      target: bundled
+      args: *model
+    command:
+      - --model
+      - "${MODEL:-base}"
+      - --compute-type
+      - "${COMPUTE_TYPE:-float16}"
+      - --data-dir
+      - /data
+    deploy: *gpu
+    network_mode: none
+    volumes:
+      - native-engines:/data
+    restart: "no"
+
+  wyoming-whisper-trt:
+    build:
+      context: .
+      dockerfile: native/whisper-server/Dockerfile
+      target: runtime
+    depends_on:
+      engine-builder:
+        condition: service_completed_successfully
+    deploy: *gpu
+    volumes:
+      - native-engines:/data:ro
+    read_only: true
+    ports:
+      - "${WHISPER_PORT:-10300}:10300"
+    environment:
+      <<: *model
+      LANGUAGE: "${LANGUAGE:-auto}"
+      URI: tcp://0.0.0.0:10300
+      DATA_DIR: /data
+      DECODER_MODE: kv
+    restart: unless-stopped
+
+volumes:
+  native-engines:

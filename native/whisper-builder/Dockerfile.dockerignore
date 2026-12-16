@@ -1,0 +1,14 @@
+**
+!native/
+!native/whisper-builder/
+!native/whisper-builder/**
+!native/whisper-mel/
+!native/whisper-mel/**
+!native/wtrt/
+!native/wtrt/**
+!whisper_trt/
+!whisper_trt/*.py
+!whisper_trt/assets/
+!whisper_trt/assets/mel.cu
+**/target/
+**/.git/

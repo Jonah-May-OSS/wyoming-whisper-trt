@@ -21,6 +21,16 @@ void require(bool ok, const char *msg) {
 void check(cudaError_t status) {
   if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
+void *lean_library() {
+  static auto lib = dlopen("libnvinfer_lean.so.11", RTLD_NOW | RTLD_LOCAL);
+  require(lib, "cannot open TensorRT 11 lean runtime");
+  return lib;
+}
+int library_version(const char *symbol) {
+  auto version = reinterpret_cast<int (*)()>(dlsym(lean_library(), symbol));
+  require(version != nullptr, symbol);
+  return version();
+}
 
 struct Runtime {
   cudaStream_t stream{};
@@ -30,14 +40,11 @@ struct Runtime {
   std::array<std::unique_ptr<ICudaEngine>,4> engines;
   std::array<std::unique_ptr<IExecutionContext>,4> contexts;
   Runtime() {
-    static auto lib = dlopen("libnvinfer_lean.so.11", RTLD_NOW | RTLD_LOCAL);
-    require(lib, "cannot open TensorRT 11 lean runtime");
     auto create = reinterpret_cast<decltype(&createInferRuntime_INTERNAL)>(
-        dlsym(lib, "createInferRuntime_INTERNAL"));
+        dlsym(lean_library(), "createInferRuntime_INTERNAL"));
     require(create, "missing TensorRT factory");
     runtime.reset(static_cast<IRuntime *>(create(&logger, NV_TENSORRT_VERSION)));
     require(runtime != nullptr,"cannot create TensorRT runtime");
-    check(cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync));
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   }
   ~Runtime() {
@@ -73,6 +80,23 @@ template<class F> bool guard(F f) noexcept {
 }
 }
 extern "C" {
+bool trt_device_identity(char *gpu, size_t gpu_size, int *sm, int *version) noexcept {
+  return guard([&]{
+    check(cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync));
+    int device{};
+    check(cudaGetDevice(&device));
+    cudaDeviceProp prop{};
+    check(cudaGetDeviceProperties(&prop, device));
+    const int written = std::snprintf(gpu, gpu_size, "%s", prop.name);
+    require(written >= 0 && static_cast<size_t>(written) < gpu_size,
+            "invalid CUDA device name");
+    *sm = 10*prop.major + prop.minor;
+    version[0] = library_version("getInferLibMajorVersion");
+    version[1] = library_version("getInferLibMinorVersion");
+    version[2] = library_version("getInferLibPatchVersion");
+    version[3] = library_version("getInferLibBuildVersion");
+  });
+}
 Runtime *trt_open() noexcept {
   Runtime *r=nullptr;
   guard([&]{r=new Runtime();});
@@ -86,12 +110,9 @@ bool trt_load(Runtime *r, int i, const void *data,size_t n) noexcept {
     require(engine!=nullptr,"cannot deserialize plan");
   });
 }
-bool trt_prepare(Runtime *r, cudaStream_t *stream, int *sm) noexcept {
+bool trt_prepare(Runtime *r, cudaStream_t *stream) noexcept {
   return guard([&]{
     r->prepare();
-    cudaDeviceProp prop{};
-    check(cudaGetDeviceProperties(&prop,0));
-    *sm=10*prop.major+prop.minor;
     *stream=r->stream;
   });
 }

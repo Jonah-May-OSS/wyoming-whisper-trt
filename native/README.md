@@ -100,7 +100,7 @@ runtime loaded them read-only and returned the expected lamp transcript
 for all 30 timed runs after five warmups. NVRTC was absent from its maps.
 ARM64 packaging and additional models remain unverified.
 
-For a torch-free target builder, first test exporting the final ONNX graphs
+The [native target builder](whisper-builder/README.md) tests exporting the final ONNX graphs
 once per model and precision. Include external weights, positional data,
 shape profiles, precision rules and checksums. Compile on the target GPU
 through TensorRT's native parser and builder, preserving flags, timing cache

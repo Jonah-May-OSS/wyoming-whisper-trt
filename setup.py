@@ -37,6 +37,7 @@ setup(
             "calibration/*.wav",
             "assets/*.tiktoken",
             "assets/*.npz",
+            "assets/*.cu",
         ],
     },
     install_requires=requirements,

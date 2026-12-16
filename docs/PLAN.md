@@ -384,6 +384,11 @@ also measures the native GLaDOS inference floor.
 
 ### Close recap
 
+Closed 2026-12-16 after all ten checks passed on #1198. Rust matched the
+reference transcripts, reduced steady RSS by 20% and cut median Wyoming
+latency by 7.9% on the RTX 3050. Proceed with Rust for both services.
+The comparison covers two base models and a limited speech corpus.
+
 ---
 
 ## Phase 4: Lean runtime + version-compatible engines
@@ -551,6 +556,50 @@ Revisit the split when a Jetson is available for on-device checks.
 ### Close recap
 
 ---
+
+## Phase 7: Production Rust images for 2.0.0
+
+Keep the 1.5.0 pair available for rollback. Use the same Wyoming wire crate
+as GLaDOS. Keep model export separate from deployment.
+
+- [x] **T1 — Server.** Resolve prepared checkpoints from deployment settings,
+  validate the requested engine before binding and serve from a read-only
+  cache. Check startup failures, real Wyoming speech, parity and image contents.
+  On an RTX 4080 the read-only base.en FP16 server matched all 240 timed
+  reference transcripts across four fixtures. Summed p50 fell 33.2 to 30.2 ms,
+  RSS 308 to 264 MiB. Load rose 0.584 to 0.666 s and three fixture p99s rose.
+  Missing cache failed before bind. The image scan and 30 TCP requests passed.
+- [x] **T2 — Offline export.** Stage the four graphs, external weights,
+  positional array and build metadata with checksums. Check the bundle against
+  the reference export, including dynamic shapes and builder flags.
+  CPU export produced a 335 MiB base.en FP16 bundle. All four binding lists,
+  flatteners, positional metadata and flags matched the 1.5.0 checkpoint.
+  Tiny and base.en passed ONNX checks. The native parser accepted the
+  dynamic profiles. Python is still needed to export a new bundle offline.
+- [x] **T3 — Native preparation.** Compile staged graphs and the mel kernel on
+  the target GPU without Python. Check cold build, cache reuse, corruption
+  handling and Python rollback. Require exact transcripts with matched
+  TensorRT timing data. Report independent cold builds separately. Measure
+  artifact bytes, peak memory, build time and latency before switching defaults.
+  [RTX 4080 validation](benchmarks/rust-builder.md) passed for a 1.5.0
+  timing-cache upgrade, Python rollback, reuse and damage checks. A clean
+  build added a period on one of four clips. Matching timings in either
+  direction restored exact text. Python alone reproduced the difference
+  with different timings. All ten additional
+  GLaDOS recordings and the four tiny.en comparisons matched.
+  - [x] Upgrade a 1.5.0 checkpoint without re-export or compilation of plans.
+    The native builder prepared the mel kernel in 420 ms, kept the archive
+    byte-identical and rejected a corrupt plan before writing. All 240
+    reference comparisons and 30 read-only Wyoming requests passed.
+- [x] **T4 — Deployment.** Validate reproducible model delivery and both image
+  architectures, CLI compatibility, CI and upgrade instructions. Compare
+  against 1.5.0 before retiring the Python application or publishing 2.0.0.
+  Both native images built on amd64 and arm64. CI also checks a bundled
+  tiny.en export. Two amd64 base.en exports matched byte for byte across
+  all ten files. The offline Compose builder reused its checkpoint on restart.
+  The read-only server passed 30 speech requests, silence and concurrent
+  clients on each launch. See [deployment and limits](../DEPLOYMENT.md#rust-preview).
+  The preview remains opt-in alongside the 1.5.0 defaults.
 
 ## Deferred
 
