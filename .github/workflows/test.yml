@@ -4,6 +4,7 @@ permissions:
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, closed]
     branches: [ main ]
     # Deliberately short. 'tests/**' used to be ignored, which meant a PR that
     # only touched tests ran no tests at all; '.github/**' was ignored, which
@@ -19,12 +20,14 @@ on:
 # Superseded runs are cancelled so the single self-hosted GPU runner is not
 # working through a queue of commits nobody is waiting on. Scoped per PR, so
 # concurrent PRs still queue rather than cancel each other.
+# Closing or merging a PR enters the same group and skips all work.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   native:
+    if: github.event.action != 'closed'
     name: Native Whisper images (${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -79,6 +82,7 @@ jobs:
   # CI exercises the interpreter the container actually runs. Closing that
   # means moving the image, not adding a second leg here.
   unit_tests:
+    if: github.event.action != 'closed'
     name: "Unit tests"
     runs-on: ubuntu-latest
     steps:
@@ -138,6 +142,7 @@ jobs:
         run: .venv/bin/python -m pytest tests -v -ra
 
   wait_for_checks:
+    if: github.event.action != 'closed'
     name: "Wait for required checks"
     runs-on: ubuntu-latest
     steps:
