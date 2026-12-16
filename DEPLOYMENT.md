@@ -4,6 +4,16 @@ The one-shot builder exports four TensorRT engines. The Wyoming server loads
 the resulting checkpoint with lean TensorRT and serves PCM over TCP port 10300.
 Use the same GPU, model, compute type, volume and release tag for both images.
 
+## Rust preview
+
+The instructions below cover the released Python pair. For 2.0.0, follow
+the [offline export and Rust builder guide](native/whisper-builder/README.md).
+Mount the trusted ONNX bundle read-only in the builder, give it write access
+to a separate engine cache, and mount only that cache read-only in the
+[server](native/whisper-server/README.md). Both containers need the same
+GPU. The Rust server requires a prepared mel kernel and never builds files
+at startup. Keep the 1.5.0 pair and its original volume for rollback.
+
 ## Docker Compose
 
 Build from a checkout that includes the torch2trt submodule:
