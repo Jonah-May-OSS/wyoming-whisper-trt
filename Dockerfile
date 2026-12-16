@@ -2,7 +2,7 @@
 
 # The pinned wheels provide CUDA and TensorRT. Both dGPU images can share
 # Ubuntu and Python without installing the NVIDIA development toolkit.
-FROM ubuntu:24.04 AS gpu-base
+FROM ubuntu:26.04 AS gpu-base
 
 ARG UBUNTU_MIRROR=archive.ubuntu.com
 RUN sed -i "s|http://archive.ubuntu.com/ubuntu|http://$UBUNTU_MIRROR/ubuntu|g" /etc/apt/sources.list.d/ubuntu.sources \
