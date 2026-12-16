@@ -6,4 +6,5 @@ license = "MIT"
 description = "Read and write Wyoming protocol events"
 
 [dependencies]
+serde = "1"
 serde_json = "1"

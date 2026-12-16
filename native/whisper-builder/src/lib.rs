@@ -1,5 +1,6 @@
 //! Validate a staged Whisper ONNX bundle and publish a v1 checkpoint.
 //! Treat bundles and caches as trusted local inputs, mounted read-only during use.
+pub mod graphs;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -136,6 +137,19 @@ fn safe_file(dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn file_digest(file: &mut File) -> Result<String> {
+    let mut hash = Sha256::new();
+    let mut buf = [0; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return Ok(hex::encode(hash.finalize())),
+            Ok(n) => hash.update(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 impl Bundle {
     pub fn load(dir: &Path) -> Result<Self> {
         let manifest = safe_file(dir, "manifest.json")?;
@@ -144,29 +158,28 @@ impl Bundle {
             "oversized bundle manifest"
         );
         let bytes = fs::read(manifest)?;
-        let mut bundle: Self = serde_json::from_slice(&bytes)?;
-        bundle.digest = hex::encode(Sha256::digest(bytes));
-        bundle.validate()?;
+        let bundle = Self::from_manifest(&bytes)?;
         for (name, digest) in &bundle.files {
             let path = safe_file(dir, name).with_context(|| format!("checking {name}"))?;
-            let mut hash = Sha256::new();
             let mut file = File::open(path)?;
             ensure!(file.metadata()?.len() > 0, "empty {name}");
-            let mut buf = [0; 64 * 1024];
-            loop {
-                match file.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => hash.update(&buf[..n]),
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e.into()),
-                }
-            }
             ensure!(
-                &hex::encode(hash.finalize()) == digest,
+                &file_digest(&mut file)? == digest,
                 "checksum mismatch for {name}"
             );
         }
         Ok(bundle)
+    }
+
+    fn from_manifest(bytes: &[u8]) -> Result<Self> {
+        let mut bundle: Self = serde_json::from_slice(bytes)?;
+        bundle.digest = hex::encode(Sha256::digest(bytes));
+        bundle.validate()?;
+        Ok(bundle)
+    }
+
+    pub fn reusable(&self, path: &Path, target: &Target, mb: u64) -> bool {
+        verify(path, &self.metadata(target, mb)).is_ok()
     }
 
     fn validate(&self) -> Result<()> {

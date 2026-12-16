@@ -5,6 +5,7 @@
 
 use std::io::{self, BufRead, Read, Write};
 
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde_json::{json, Map, Value};
 
 const WYOMING_VERSION: &str = "1.12.0";
@@ -124,8 +125,40 @@ impl Event {
 }
 
 fn parse_object(bytes: &[u8], section: &str) -> io::Result<Map<String, Value>> {
-    serde_json::from_slice(bytes)
-        .map_err(|error| invalid_data(format!("invalid Wyoming event {section}: {error}")))
+    // Both sections are length-bounded by Event::read. Require one UTF-8
+    // JSON object and reject ambiguous fields before accepting any lengths.
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| invalid_data(format!("invalid UTF-8 in Wyoming event {section}")))?;
+    let object = text.trim_matches([' ', '\t', '\r', '\n']);
+    if !object.starts_with('{') || !object.ends_with('}') {
+        return Err(invalid_data(format!("expected a Wyoming {section} object")));
+    }
+    let mut parser = serde_json::Deserializer::from_str(object);
+    let invalid = |error| invalid_data(format!("invalid Wyoming event {section}: {error}"));
+    let fields = parser.deserialize_map(Fields).map_err(invalid)?;
+    parser.end().map_err(invalid)?;
+    Ok(fields)
+}
+
+struct Fields;
+
+impl<'de> Visitor<'de> for Fields {
+    type Value = Map<String, Value>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a Wyoming object with unique fields")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut fields = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if fields.contains_key(&key) {
+                return Err(de::Error::custom("duplicate Wyoming field"));
+            }
+            fields.insert(key, map.next_value::<Value>()?);
+        }
+        Ok(fields)
+    }
 }
 
 fn read_length(header: &Map<String, Value>, key: &str, limit: usize) -> io::Result<usize> {
@@ -293,6 +326,22 @@ mod tests {
             assert_eq!(
                 Event::read(&mut wire).unwrap_err().kind(),
                 io::ErrorKind::UnexpectedEof
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_ambiguous_json_sections() {
+        for mut wire in [
+            &b"{\"type\":\"info\",\"type\":\"describe\"}\n"[..],
+            &b"{\"type\":\"info\",\"data_length\":0,\"data_length\":2}\n{}"[..],
+            &b"{\"type\":\"info\",\"data_length\":13}\n{\"a\":1,\"a\":2}"[..],
+            &b"{\"type\":\"info\"}{}\n"[..],
+            &b"{\"type\":\"info\",\"data_length\":4}\n{}{}"[..],
+        ] {
+            assert_eq!(
+                Event::read(&mut wire).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
             );
         }
     }

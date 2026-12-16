@@ -22,7 +22,8 @@ sha2 = "0.11"
 tempfile = "3"
 whisper-mel = { path = "../whisper-mel", optional = true }
 wtrt = { path = "../wtrt" }
-zip = { version = "9.9", default-features = false }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+half = "2"
 
 [build-dependencies]
 cc = "1"

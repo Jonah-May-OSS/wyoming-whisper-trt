@@ -1,41 +1,47 @@
-# Native Whisper server for 2.0.0
+# Whisper server
 
-This Rust executable uses a trusted read-only version 1 checkpoint and
-prepared GPU mel kernel. A C++ adapter owns the TensorRT lean runtime,
-contexts, shared workspace and step graph. Rust owns device buffers, the KV
-cache, tokenizer, silence gate and Wyoming handler. Python is used for the
-reference comparison and offline model export on the build host.
+The Rust server reads a trusted version 1 `.wtrt` checkpoint and GPU mel
+kernel. The [builder](../whisper-builder/README.md) prepares both on the
+same GPU. Rust handles device buffers, the KV cache, tokenization, silence
+detection and the Wyoming protocol. A C++ adapter owns the TensorRT Lean
+runtime, execution contexts, shared workspace and CUDA step graph.
 
-Build from the repository root.
+## Start a prepared server
+
+After following the [builder guide](../whisper-builder/README.md#build-and-run),
+use its image and volume names. For example, enable transcript events with
 
 ```sh
-docker build -f native/whisper-builder/Dockerfile --target bundled \
-    --build-arg MODEL=base.en -t whisper-builder .
-docker build -f native/whisper-server/Dockerfile -t whisper-native .
-docker volume create whisper-lab
-docker run --rm --gpus all --network none -v whisper-lab:/data whisper-builder \
-    --model base.en --compute-type float16 --data-dir /data
-docker run --rm --gpus all -v whisper-lab:/data:ro -p 10300:10300 \
-    whisper-native --data-dir /data --model base.en --compute-type float16 --streaming
+docker run --rm --gpus device=0 --read-only -v whisper-native-cache:/data:ro \
+    -p 127.0.0.1:10300:10300 whisper-serve \
+    --model base.en --compute-type float16 --data-dir /data --streaming
 ```
 
-See the [upgrade instructions](../whisper-builder/README.md#upgrade-an-existing-150-checkpoint).
-An existing 1.5.0 plan can be reused
-once the matching `whisper-mel-sm*.cubin` is present. Do not modify files
-in place while they are mapped. Archive integrity checks do not authenticate
-the source. Both plans and GPU code must come from a trusted builder.
+The server checks the cache for the requested model, precision, GPU and
+TensorRT version before binding its socket. Use `--debug` to log cache
+lookup or `--checkpoint` to select a specific trusted archive. An absent
+or incompatible checkpoint fails startup. Do not replace mapped files
+while the server is running.
 
-This server uses four fused plans with FP32 tensor boundaries, int64
-tokens, CUDA graphs and the prepared mel path. It handles a single 30 s
-window. It does not implement CPU mel, no-prefill or graph-free fallbacks.
-The Compose settings `MODEL`, `LANGUAGE`, `URI`, `DATA_DIR`, `COMPUTE_TYPE`
-and `DECODER_MODE=kv` work without an entrypoint script. Defaults are
-`base`, `auto`, `tcp://0.0.0.0:10300`, `/data`, `float16` and `kv`.
-Use `--checkpoint` to test a specific trusted file. For deployment, use
-`--data-dir` so the server checks the target GPU and TensorRT cache key.
-Missing or incompatible artifacts fail startup. The server never rebuilds them.
-The driver and GPU must match the engines. Port 10300 is the default.
-Use `--help` for language, prompt, threshold and transport settings.
+## Wyoming behavior
 
-Run tests without a GPU with
-`docker buildx build -f native/whisper-server/Dockerfile --target tests --output type=cacheonly .`.
+- `--uri` defaults to `tcp://0.0.0.0:10300`. The server also accepts
+  `stdio://` or a Unix socket such as `unix:///run/whisper/server.sock`.
+  Mount a writable socket directory when using a read-only root.
+- Send `transcribe`, `audio-start`, one or more `audio-chunk` events and
+  `audio-stop`. The server converts integer PCM to mono 16 kHz and uses
+  the first 30 seconds. Keep the audio format consistent across chunks.
+  Clients handle voice activity detection.
+- The normal response is a final `transcript`. With `--streaming`, the
+  server sends `transcript-start`, one `transcript-chunk` for nonempty
+  text, the final `transcript` and `transcript-stop`. These events follow
+  `audio-stop`. They do not provide live partial decoding.
+- Set `--initial-prompt` to bias recognition toward names or vocabulary.
+  An explicit language in the client request overrides `--language`.
+  See [configuration](../../README.md#configuration) for silence settings.
+
+The server uses `DECODER_MODE=kv`, four fused plans with FP32 tensor
+boundaries, int64 tokens and CUDA graphs. Use 1.5.0 for CPU mel,
+`--decoder-mode simple`, `--no-prefill-engine`, `--no-cuda-graphs` or
+custom `--log-format`. See [contributing](../../CONTRIBUTING.md) for
+build checks and inference measurements.

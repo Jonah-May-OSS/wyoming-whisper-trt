@@ -1,3 +1,0 @@
-[submodule "torch2trt"]
-	path = torch2trt
-	url = https://github.com/Jonah-May-OSS/torch2trt

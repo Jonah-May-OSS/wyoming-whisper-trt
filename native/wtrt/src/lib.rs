@@ -23,7 +23,9 @@ pub enum Error {
     Io(#[from] io::Error),
     #[error("invalid checkpoint ZIP: {0}")]
     Zip(#[from] zip::result::ZipError),
-    #[error("legacy torch.save checkpoint; convert with `python -m whisper_trt.ckpt convert <old> <new>`")]
+    #[error(
+        "legacy torch.save checkpoint; convert with the 1.5.0 checkpoint tool before upgrading"
+    )]
     LegacyCheckpoint,
     #[error("invalid manifest.json: {0}")]
     Json(#[from] serde_json::Error),

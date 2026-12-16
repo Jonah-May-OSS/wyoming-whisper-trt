@@ -21,8 +21,9 @@ freed is room for a larger model, which matters most on unified-memory Jetson.
 - Jetson/iGPU getting the *lean* runtime (JetPack ships its own TensorRT; see
   Phase 6, which only makes it torch-free if JetPack allows it).
 
-**Status:** Whisper 1.5.0 remains the published default. The
-[2.0.0 Rust preview](../DEPLOYMENT.md#rust-preview) is opt-in on main.
+**Status:** Whisper 2 uses the [Rust builder and server](../DEPLOYMENT.md)
+by default from source. Version 1.5.0 remains available for rollback.
+The original Python architecture and measurements below are historical.
 Phases 3 and 7 are complete. Phase 6 awaits Jetson hardware.
 
 ### Baseline and measured potential (lab k3s pod, 12 GB sm89 GPU, TRT 11.5.0.63, base.en kv_graph fp16, 2026-12-14)
@@ -614,6 +615,25 @@ and summed fixture p50 fell from 33.9 to 31.3 ms. Load time rose from
 0.513 to 0.653 s and one fixture's p99 increased. Track independent
 cold-build punctuation differences separately. Keep 1.5.0 available for
 INT8 export, simple decoding and graph-free inference.
+
+## Rust cutover for 2.0.0
+
+- [x] **Switch the default and remove Python.** Reconstruct the FP16 graphs
+  from pinned OpenAI weights, verify each file against the reference export,
+  and run a cold GPU build followed by offline cache reuse and a read-only
+  Wyoming test. Replace Python tooling, CI, deployment examples and release
+  packaging. Check both architectures before merging.
+  All six Tiny, Base and Small FP16 variants reproduced the reference
+  graph files and positional data byte for byte. Both images passed the
+  Python scan. On the RTX 4080, base.en passed cold preparation, offline
+  reuse, speech, silence and concurrent clients. The [cutover check](benchmarks/rust-builder.md#native-cutover-check)
+  records a tiny.en recognition error also reproduced on 1.5.0.
+  Other models require a compatible checkpoint or staged bundle.
+  The default multilingual base Compose deployment passed the command,
+  silence and two-client smoke test on the same GPU.
+- [x] **Validate incoming Wyoming JSON.** Reject duplicate header or
+  detached-data keys and trailing objects. All ten shared wire tests passed,
+  including the existing inline and detached data merge behavior.
 
 ## Deferred
 

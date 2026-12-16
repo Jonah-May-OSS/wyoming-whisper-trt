@@ -5,7 +5,7 @@ use std::{env, fs, path::PathBuf};
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     for (name, count) in [("gpt2", 50256), ("multilingual", 50257)] {
-        let path = format!("../../whisper_trt/assets/{name}.tiktoken");
+        let path = format!("../assets/{name}.tiktoken");
         println!("cargo:rerun-if-changed={path}");
         let ranks = fs::read_to_string(&path).unwrap();
         let mut bytes = Vec::new();

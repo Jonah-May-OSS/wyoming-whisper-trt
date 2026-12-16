@@ -6,6 +6,21 @@ including external weights and metadata. The local amd64 native builder
 image measured 2.19 GB compressed. This excludes the model bundle.
 The server measured 45.8 MB. Both images passed Python file scans.
 
+## Native cutover check
+
+After switching to built-in graphs, the GPU smoke client tested the original
+stereo lamp recording and a 16 kHz mono copy. With an English language hint
+the new base.en checkpoint returned “Turn on the living room lamp” on both.
+The 1.5.0 implementation gave the same text on the mono copy using that
+checkpoint. Discovery, silence, two concurrent clients and offline cache
+reuse passed. The server ran read-only.
+
+The tiny.en checkpoint returned empty text with an English hint and “Turn
+on the living room, Liam.” in automatic mode on the mono copy. The previous
+implementation reproduced both results three times on the same checkpoint.
+Consequently CI checks tiny.en graph reconstruction and uses base.en for
+the command assertion. Text parity alone does not establish accuracy.
+
 ## Preparation
 
 | Starting state | Wall time | Sampled peak RSS |

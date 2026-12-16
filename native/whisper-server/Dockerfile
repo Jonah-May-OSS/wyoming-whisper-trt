@@ -26,10 +26,11 @@ COPY --from=rust /usr/local/rustup /usr/local/rustup
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH LD_LIBRARY_PATH=/opt/nvidia
 WORKDIR /src/native/whisper-server
 COPY native/ /src/native/
-COPY wyoming_whisper_trt/VERSION /src/wyoming_whisper_trt/VERSION
-COPY whisper_trt/assets/ /src/whisper_trt/assets/
+COPY VERSION /src/VERSION
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/native/whisper-server/target \
-    cargo build --locked --release && cp target/release/whisper-server /usr/local/bin/
+    cargo build --locked --release && cp target/release/whisper-server target/release/whisper-smoke /usr/local/bin/
+FROM debian:bookworm-slim AS smoke
+COPY --from=build /usr/local/bin/whisper-smoke /usr/local/bin/whisper-smoke
 FROM build AS tests
 RUN rustup component add rustfmt clippy
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/native/whisper-server/target \
@@ -41,4 +42,5 @@ ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility LD_LIB
 COPY --from=lean /usr/src/wyoming-whisper-trt/.venv/lib/python3.12/site-packages/tensorrt_lean_libs/libnvinfer_lean.so.11 /opt/nvidia/
 COPY --from=dev /opt/nvidia/libcudart.so.13 /opt/nvidia/
 COPY --from=build /usr/local/bin/whisper-server /usr/local/bin/
+COPY native/assets/LICENSE-Whisper /usr/share/doc/whisper/LICENSE
 ENTRYPOINT ["/usr/local/bin/whisper-server"]

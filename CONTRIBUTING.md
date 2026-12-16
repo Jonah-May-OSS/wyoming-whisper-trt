@@ -1,199 +1,90 @@
 # Contributing to Wyoming Whisper TRT
 
-Thank you for your interest in contributing to Wyoming Whisper TRT! This document provides guidelines and instructions for development.
+Read the [project plan](docs/PLAN.md) and the [crate overview](native/README.md)
+before changing preparation or inference. Use a recent stable Rust toolchain
+with rustfmt and Clippy. The repository has one lockfile per crate. Commit
+lockfile updates with the dependency change that requires them. Use LF line
+endings.
 
-## Working with GitHub Copilot
+## Checks without a GPU
 
-This repository is configured to work with [GitHub Copilot coding agent](https://docs.github.com/en/copilot/tutorials/coding-agent). If you're using Copilot, it will automatically reference the instructions in `.github/copilot-instructions.md` to understand:
+Run these commands from the repository root in a POSIX shell. The two crates
+linked to NVIDIA libraries build in Docker so you do not need a local CUDA
+toolkit. Docker BuildKit needs network access for base images and dependencies.
 
-- Project structure and conventions
-- Build, test, and validation procedures
-- Coding standards and best practices
-- Common development tasks and workflows
-
-These instructions help Copilot make more informed and contextually appropriate contributions. Even if you're not using Copilot, the instructions file serves as a comprehensive reference for working effectively with this codebase.
-
-## Development Setup
-
-### Prerequisites
-
-- Python 3.12 or higher
-- NVIDIA GPU with CUDA support (or CPU for development)
-- Git with submodules initialized
-
-### Setting Up the Development Environment
-
-1. Clone the repository with submodules:
-```bash
-git clone --recursive https://github.com/Jonah-May-OSS/wyoming-whisper-trt.git
-cd wyoming-whisper-trt
+```sh
+set -e
+for manifest in native/*/Cargo.toml; do
+    crate=${manifest%/Cargo.toml}
+    case "$crate" in native/whisper-server|native/whisper-builder) continue ;; esac
+    (
+        cd "$crate"
+        cargo fmt --check
+        cargo clippy --locked --all-targets -- -D warnings
+        cargo test --locked
+    )
+done
+for crate in whisper-builder whisper-server; do
+    docker buildx build -f "native/$crate/Dockerfile" --target tests --output type=cacheonly .
+done
+docker compose -f docker-compose-github.yaml config --quiet
+docker compose -f docker-compose.yaml config --quiet
+bash -n script/check-native-gpu.sh
+git diff --check
 ```
 
-2. If you already cloned without submodules:
-```bash
-git submodule update --init --recursive
+Keep Rust unsafe blocks small and explain the ownership, lifetime or ABI
+assumption at each call site. Cover failure paths for malformed archives,
+invalid settings and disconnected clients. Avoid modifying engine files
+while a reader has them mapped.
+
+## GPU smoke test
+
+Use a separate Compose project, a test volume and a loopback port. The
+first run downloads weights. The server must wait for successful engine
+preparation. Run the following from the repository root with an NVIDIA
+GPU accessible to Docker.
+
+```sh
+(
+set -e
+export COMPOSE_PROJECT_NAME=whisper-test MODEL=base.en COMPUTE_TYPE=float16
+export WHISPER_PORT=127.0.0.1:15377
+export COMPOSE_FILE=docker-compose-github.yaml
+docker compose up --build -d
+docker compose logs engine-builder wyoming-whisper-trt
+docker build -f native/whisper-server/Dockerfile --target smoke -t whisper-smoke:local .
+docker run --rm --network "container:$(docker compose ps -q wyoming-whisper-trt)" \
+    -v "$PWD/tests:/fixtures:ro" --entrypoint /usr/local/bin/whisper-smoke \
+    whisper-smoke:local /fixtures/turn_on_the_living_room_lamp.wav \
+    --address 127.0.0.1:10300 --model base.en
+docker compose down
+docker compose run --rm engine-builder
+docker compose down --volumes
+docker image rm whisper-smoke:local
+)
 ```
 
-3. Run the setup script to create a virtual environment and install dependencies:
-```bash
-chmod +x script/setup
-python script/setup --dev
-```
+The smoke client checks model discovery, a spoken command, silence and
+concurrent requests. The second builder invocation should log `Reusing`.
+Only remove volumes created for the test. CI runs the corresponding
+[GPU script](script/check-native-gpu.sh) with binaries and libraries
+extracted from the checked images.
 
-This will install both production and development dependencies, including:
-- pytest and pytest-asyncio for testing
-- ruff for linting and formatting
-- ty for type checking
+## Measuring a change
 
-## Code Quality Tools
+For a controlled comparison, keep the GPU, model, precision and audio
+identical. Reuse the same checkpoint for server changes or the same
+TensorRT timings for builder changes. Require exact text in these runs.
+Report cold-build differences separately.
 
-This project uses modern Python development tools to maintain code quality:
+The server accepts `--clips clip.wav --runs 30 --out results.json` for
+local inference measurements. Use mono 16 kHz signed PCM16 WAV files
+and a writable output directory. This mode bypasses Wyoming transport
+and disables the no-speech gate. It records transcripts, wall and CPU
+time per run, load time, RSS and high-water memory. Measure real client
+latency separately. Document the hardware, sample counts, cache state,
+median, tail latency and any changed transcripts in your pull request.
 
-### Ruff - Fast Linting and Formatting
-
-[Ruff](https://github.com/astral-sh/ruff) is a fast, Rust-based linter and formatter. It is the only formatter and import sorter this project uses, replacing black, isort, flake8 and pylint.
-
-**Run linting checks:**
-```bash
-python script/lint
-```
-
-This runs:
-- `ruff check` - Linting (errors, style issues, import order)
-- `ruff format --check` - Verify code formatting
-- `ty check` - Type checking
-
-These are the same tools, over the same paths, that the Ruff and ty workflows
-run in CI, so a green `script/lint` means a green CI.
-
-**Auto-fix issues:**
-```bash
-python script/format
-```
-
-This runs:
-- `ruff check --fix` - Auto-fix linting issues (including import order)
-- `ruff format` - Format code
-
-### Pytest - Testing Framework
-
-We use pytest with asyncio support for testing.
-
-**Run tests:**
-```bash
-python script/test
-```
-
-**Run specific tests:**
-```bash
-source .venv/bin/activate
-pytest tests/test_faster_whisper.py -v
-pytest tests/test_faster_whisper.py::test_faster_whisper -v
-```
-
-**Test configuration** is in `pyproject.toml` under `[tool.pytest.ini_options]`.
-
-## Configuration Files
-
-### pyproject.toml
-
-The main configuration file for the project, containing:
-- Project metadata and dependencies
-- Pytest configuration
-- Ruff linting and formatting rules
-- ty type-checking settings
-
-## Coding Standards
-
-### Import Sorting
-
-Imports should be sorted in the following order:
-1. Standard library imports
-2. Third-party library imports
-3. Local application imports
-
-Ruff handles this automatically (`script/format`).
-
-### Type Hints
-
-- Use type hints for function parameters and return values
-- Use `from typing import` for complex types
-- Prefer modern Python 3.12+ type syntax when possible
-
-### Docstrings
-
-- Use Google-style docstrings
-- Include docstrings for public modules, classes, and functions
-- Be descriptive but concise
-
-### Line Length
-
-- Maximum line length is 88 characters (the Ruff default)
-- The formatter will handle this automatically
-
-## Testing Guidelines
-
-### Writing Tests
-
-1. Place tests in the `tests/` directory
-2. Name test files with `test_` prefix (e.g., `test_handler.py`)
-3. Name test functions with `test_` prefix
-4. Use pytest fixtures for common setup
-5. Use `@pytest.mark.asyncio` for async tests
-
-### Test Coverage
-
-- Write tests for new features
-- Update existing tests when modifying functionality
-- Aim for meaningful test coverage, not just high percentages
-
-## Pull Request Process
-
-1. **Fork and create a branch:**
-   ```bash
-   git checkout -b feature/your-feature-name
-   ```
-
-2. **Make your changes:**
-   - Follow coding standards
-   - Write tests for new functionality
-   - Update documentation as needed
-
-3. **Run quality checks:**
-   ```bash
-   python script/format  # Auto-format code
-   python script/lint    # Check for issues
-   python script/test    # Run tests
-   ```
-
-4. **Commit your changes:**
-   ```bash
-   git add .
-   git commit -m "Description of your changes"
-   ```
-
-5. **Push and create a pull request:**
-   ```bash
-   git push origin feature/your-feature-name
-   ```
-
-6. **Respond to review feedback**
-
-## CI/CD Pipeline
-
-The project uses GitHub Actions for continuous integration:
-
-- **Ruff**: Runs linting and format checks on all PRs
-- **Tests**: Runs the full test suite (on self-hosted runners with GPU)
-
-All checks must pass before a PR can be merged.
-
-## Getting Help
-
-- Open an issue for bugs or feature requests
-- Check existing issues and pull requests first
-- Provide detailed information and examples
-
-## License
-
-By contributing, you agree that your contributions will be licensed under the MIT License.
+See the [builder comparison](docs/benchmarks/rust-builder.md) for the
+previous methodology and [deployment](DEPLOYMENT.md) for rollback.

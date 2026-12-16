@@ -1,12 +1,4 @@
-# This workflow uses actions that are not certified by GitHub.
-# They are provided by a third-party and are governed by
-# separate terms of service, privacy policy, and support
-# documentation.
-
-# GitHub recommends pinning actions to a commit SHA.
-# To get a newer version, you will need to update the SHA.
-# You can also reference a tag or branch, but the action may change without warning.
-
+# Native builds for both discrete GPU architectures. JetPack stays on 1.5.0.
 name: Publish Docker Images
 permissions:
   contents: read
@@ -16,50 +8,134 @@ on:
   release:
     types: [published]
 
+env:
+  IMAGE: captnspdr/wyoming-whisper-trt
+
 jobs:
-   build_and_push_images:
-    name: Build and Push Docker Images
-    runs-on: self-hosted
+  build_dgpu:
+    name: Build dGPU images (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            # Use a native SBSA runner.
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@0c366fd6a839edf440554fa01a7085ccba70ac98
+
+      # Leave room for the library donor, compilation and both image targets.
+      - name: Reclaim disk for the image build
+        run: |
+          df -h /
+          for d in /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                   /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+                   /usr/share/swift; do
+            sudo rm -rf "$d"
+          done
+          df -h /
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@21162887f0d6e25b4e8eafb0cf44cf9bf7f6acd3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@ba754150c9dbbaa912ae0ac3cfba43f84195cef2
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Extract labels for Docker
+        id: meta
+        uses: docker/metadata-action@c3b064c6d7c32446d6bc214ea075f1caad2de35a
+        with:
+          images: ${{ env.IMAGE }}
+
+      - name: Extract builder labels
+        id: builder-meta
+        uses: docker/metadata-action@c3b064c6d7c32446d6bc214ea075f1caad2de35a
+        with:
+          images: ${{ env.IMAGE }}-builder
+
+      # Pushed by digest, not by tag: two jobs pushing the same tag would
+      # each overwrite the other's manifest. The merge job below is what
+      # turns the two digests into one multi-arch tag.
+      - name: Build and push preparation image by digest
+        id: build
+        uses: docker/build-push-action@83bfd93ab480705a7b99a2ed02765137f5ab55ba
+        with:
+          context: .
+          file: ./native/whisper-builder/Dockerfile
+          target: builder
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.builder-meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }}-builder,push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true,compression=zstd,compression-level=3,force-compression=true
+
+      - name: Build and push the lean server by digest
+        id: runtime
+        uses: docker/build-push-action@83bfd93ab480705a7b99a2ed02765137f5ab55ba
+        with:
+          context: .
+          file: ./native/whisper-server/Dockerfile
+          target: runtime
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true,compression=zstd,compression-level=3,force-compression=true
+
+      - name: Export both digests
+        run: |
+          mkdir -p /tmp/digests/{builder,runtime}
+          builder="${{ steps.build.outputs.digest }}"
+          runtime="${{ steps.runtime.outputs.digest }}"
+          touch "/tmp/digests/builder/${builder#sha256:}"
+          touch "/tmp/digests/runtime/${runtime#sha256:}"
+
+      - name: Upload the digests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/
+          if-no-files-found: error
+          retention-days: 1
+
+  merge_dgpu:
+    name: Publish dGPU ${{ matrix.target }} manifest list
+    strategy:
+      matrix:
+        include:
+          - target: builder
+            suffix: "-builder"
+          - target: runtime
+            suffix: ""
+    runs-on: ubuntu-latest
+    needs: [build_dgpu]
+    env:
+      REPOSITORY: captnspdr/wyoming-whisper-trt${{ matrix.suffix }}
     permissions:
       packages: write
       contents: read
       attestations: write
       id-token: write
     steps:
-      - name: Check out the repo
-        uses: actions/checkout@0c366fd6a839edf440554fa01a7085ccba70ac98
+      - name: Download the digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          # torch2trt is a submodule; the image now COPYs local source, so it
-          # must be present in the build context.
-          submodules: recursive
-
-      # GPU driver (nvidia runtime), Docker (dind sidecar) are provided by the
-      # self-hosted ARC runner; building the image doesn't need host CUDA/nvcc
-      # (CUDA lives in the Dockerfile base image), so no in-job installs needed.
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@f4e8deed0c3c26542279f4042c0e1d059cbf012d
-        with:
-          platforms: all
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@21162887f0d6e25b4e8eafb0cf44cf9bf7f6acd3
-        with:
-          # Route image pulls through the lab's pull-through registry caches.
-          # LAN-only mirrors; buildkit falls back to the upstream registry if
-          # a mirror is unreachable (e.g. on a GitHub-hosted runner).
-          buildkitd-config-inline: |
-            [registry."docker.io"]
-              mirrors = ["192.168.7.45:5000"]
-            [registry."192.168.7.45:5000"]
-              http = true
-            [registry."ghcr.io"]
-              mirrors = ["192.168.7.45:5001"]
-            [registry."192.168.7.45:5001"]
-              http = true
-            [registry."nvcr.io"]
-              mirrors = ["192.168.7.45:5004"]
-            [registry."192.168.7.45:5004"]
-              http = true
 
       - name: Log in to Docker Hub
         uses: docker/login-action@ba754150c9dbbaa912ae0ac3cfba43f84195cef2
@@ -71,82 +147,31 @@ jobs:
         id: meta
         uses: docker/metadata-action@c3b064c6d7c32446d6bc214ea075f1caad2de35a
         with:
-          images: captnspdr/wyoming-whisper-trt
+          images: ${{ env.REPOSITORY }}
 
-      - name: Extract builder tags and labels
-        id: builder-meta
-        uses: docker/metadata-action@c3b064c6d7c32446d6bc214ea075f1caad2de35a
-        with:
-          images: captnspdr/wyoming-whisper-trt-builder
-
-      - name: Prepare iGPU Tags
-        id: prepare-igpu-tags
-        shell: bash
+      # One image, one tag, both architectures: the client resolves its own
+      # platform on pull. imagetools assembles a manifest from layers already
+      # in the registry, so the zstd compression chosen by the per-arch
+      # builds above is what ships - it does not recompress anything.
+      - name: Create the manifest list and push it
+        working-directory: /tmp/digests/${{ matrix.target }}
         run: |
-          TAGS="${{ steps.meta.outputs.tags }}"
-          echo "Original iGPU TAGS: $TAGS"
-
-          IGPU_TAGS=""
-          for T in $TAGS; do
-            IGPU_TAGS="${IGPU_TAGS}\n${T}-igpu"
+          # Built as an array rather than relying on word splitting, so
+          # a tag or digest is never re-split and no shellcheck
+          # suppression is needed to say that is fine.
+          args=()
+          while IFS= read -r tag; do
+            args+=(-t "${tag}")
+          done < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          test "$(find . -type f | wc -l)" -eq 2
+          for digest in *; do
+            args+=("${REPOSITORY}@sha256:${digest}")
           done
+          docker buildx imagetools create "${args[@]}"
 
-          IGPU_TAGS="$(echo -e "$IGPU_TAGS" | sed '/^$/d')"
-
-          echo "Final iGPU tags (multi-line):"
-          echo "$IGPU_TAGS"
-
-          # Use here-doc for multi-line output
-          echo "igpu_tags<<EOF" >> $GITHUB_OUTPUT
-          echo "$IGPU_TAGS" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
-
-      - name: Build and Push dGPU Builder (multi-arch)
-        uses: docker/build-push-action@83bfd93ab480705a7b99a2ed02765137f5ab55ba
-        with:
-          context: .
-          file: ./Dockerfile
-          target: builder
-          tags: ${{ steps.builder-meta.outputs.tags }}
-          labels: ${{ steps.builder-meta.outputs.labels }}
-          platforms: linux/amd64,linux/arm64
-          outputs: type=image,push=true,compression=zstd,compression-level=3,force-compression=true
-
-      - name: Build and Push dGPU Image (multi-arch)
-        id: push-dgpu
-        uses: docker/build-push-action@83bfd93ab480705a7b99a2ed02765137f5ab55ba
-        with:
-          context: .
-          file: ./Dockerfile
-          target: runtime
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          platforms: linux/amd64,linux/arm64
-          # zstd layers instead of the default gzip: smaller blobs and much
-          # faster decompression on pull. `push` moves in here because it and
-          # `outputs` are mutually exclusive, and force-compression is required
-          # or unchanged layers keep their existing gzip blobs.
-          #
-          # NOTE: this emits OCI `...tar+zstd` layer media types, which the
-          # classic Docker image store cannot pull. Consumers need either
-          # containerd/podman, or Docker with the containerd snapshotter
-          # enabled (`{"features": {"containerd-snapshotter": true}}` in
-          # /etc/docker/daemon.json) -- still opt-in on Linux Docker Engine.
-          outputs: type=image,push=true,compression=zstd,compression-level=3,force-compression=true
-
-      - name: Build and Push ARM64 iGPU Image
-        id: push-arm64-igpu
-        uses: docker/build-push-action@83bfd93ab480705a7b99a2ed02765137f5ab55ba
-        with:
-          context: .
-          file: ./Dockerfile.igpu
-          tags: ${{ steps.prepare-igpu-tags.outputs.igpu_tags }}
-          # The same labels as the dGPU image, deliberately. This was
-          # '${{ steps.meta.outputs.labels }}-igpu', but that output is a
-          # newline-separated list of key=value pairs, so the suffix landed on
-          # the value of whichever label came last rather than marking the
-          # image. The '-igpu' tag is what distinguishes these builds.
-          labels: ${{ steps.meta.outputs.labels }}
-          platforms: linux/arm64
-          # zstd layers; see the note on the dGPU step above.
-          outputs: type=image,push=true,compression=zstd,compression-level=3,force-compression=true
+      - name: Inspect the published tag
+        env:
+          TAG: ${{ steps.meta.outputs.version }}
+        run: |
+          docker buildx imagetools inspect --raw "$REPOSITORY:$TAG" |
+            jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64","arm64"]'
