@@ -517,6 +517,10 @@ pod RSS/VRAM recorded vs today.
 
 ### Close recap
 
+Phase 5 closed with the 1.5.0 dGPU images published and verified in the lab.
+The server is 97.7% smaller compressed. The first deployment still needs the
+builder and a shared volume. Jetson and language ports remain deferred.
+
 ---
 
 ## Phase 6: Jetson / iGPU
