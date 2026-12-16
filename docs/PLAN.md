@@ -591,9 +591,15 @@ as GLaDOS. Keep model export separate from deployment.
     The native builder prepared the mel kernel in 420 ms, kept the archive
     byte-identical and rejected a corrupt plan before writing. All 240
     reference comparisons and 30 read-only Wyoming requests passed.
-- [ ] **T4 — Deployment.** Validate reproducible model delivery and both image
+- [x] **T4 — Deployment.** Validate reproducible model delivery and both image
   architectures, CLI compatibility, CI and upgrade instructions. Compare
   against 1.5.0 before retiring the Python application or publishing 2.0.0.
+  Both native images built on amd64 and arm64. CI also checks a bundled
+  tiny.en export. Two amd64 base.en exports matched byte for byte across
+  all ten files. The offline Compose builder reused its checkpoint on restart.
+  The read-only server passed 30 speech requests, silence and concurrent
+  clients on each launch. See [deployment and limits](../DEPLOYMENT.md#rust-preview).
+  The preview remains opt-in alongside the 1.5.0 defaults.
 
 ## Deferred
 

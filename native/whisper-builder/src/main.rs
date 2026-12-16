@@ -24,8 +24,11 @@ struct Args {
     #[arg(long, requires_all = ["model", "compute_type"], conflicts_with_all = ["data_dir","timing_cache","max_workspace_mb"])]
     checkpoint: Option<PathBuf>,
     /// Shared writable directory for the checkpoint, timing cache and mel kernel.
-    #[arg(long, required_unless_present = "checkpoint")]
+    #[arg(long, required_unless_present_any = ["checkpoint", "check_bundle"])]
     data_dir: Option<PathBuf>,
+    /// Verify every staged file and model setting without accessing CUDA or writing a cache.
+    #[arg(long, requires = "bundle", conflicts_with_all = ["checkpoint", "data_dir", "timing_cache", "max_workspace_mb"])]
+    check_bundle: bool,
     /// Read an initial timing cache from this path if no native timings exist.
     #[arg(long)]
     timing_cache: Option<PathBuf>,
@@ -199,7 +202,6 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let bundle = args.bundle.context("missing --bundle")?;
-    let data_dir = args.data_dir.context("missing --data-dir")?;
     let spec = Bundle::load(&bundle).context("checking the ONNX bundle")?;
     for (field, requested) in [("model", args.model), ("compute_type", args.compute_type)] {
         if let Some(expected) = requested {
@@ -209,6 +211,14 @@ fn main() -> Result<()> {
             );
         }
     }
+    if args.check_bundle {
+        println!(
+            "Verified {} {}",
+            spec.meta["model"], spec.meta["compute_type"]
+        );
+        return Ok(());
+    }
+    let data_dir = args.data_dir.context("missing --data-dir")?;
     let target = device()?;
     let mb = args
         .max_workspace_mb

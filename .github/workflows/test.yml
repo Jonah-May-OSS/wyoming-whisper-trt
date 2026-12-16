@@ -72,6 +72,17 @@ jobs:
             test -s /opt/nvidia/libnvrtc.so.13
             ldd /usr/local/bin/whisper-builder | grep "libnvonnxparser.so.11 => /"'
 
+      - name: Check the offline deployment and model delivery
+        run: |
+          docker compose -f docker-compose-native.yaml config --quiet
+          docker build -f native/whisper-builder/Dockerfile --target bundled \
+            --build-arg MODEL=tiny.en -t whisper-bundled:ci .
+          docker run --rm --network none --read-only whisper-bundled:ci \
+            --check-bundle --model tiny.en --compute-type float16
+          docker run --rm --network none --entrypoint sh whisper-bundled:ci -ec '
+            test -z "$(find /usr /opt -name "*.py" -print -quit)"
+            ! command -v python3'
+
   # The fast gate: the whole suite minus the GPU-marked tests, on a hosted
   # runner, against the pinned requirements. Fails the PR before the expensive
   # self-hosted job is ever queued.

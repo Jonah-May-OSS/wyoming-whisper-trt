@@ -1,5 +1,10 @@
 # Native Whisper engine preparation
 
+For a self-contained builder image, use the
+[native deployment instructions](../../DEPLOYMENT.md#rust-preview). The
+`bundled` target packages one model and precision. The default `builder`
+target below accepts an external bundle or an existing checkpoint.
+
 Run from the repository root. The **offline export** uses Python, PyTorch,
 OpenAI Whisper and ModelOpt from the build environment. It runs on CPU by
 default. Export once per model and precision. Use a new destination directory.

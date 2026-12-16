@@ -6,13 +6,57 @@ Use the same GPU, model, compute type, volume and release tag for both images.
 
 ## Rust preview
 
-The instructions below cover the released Python pair. For 2.0.0, follow
-the [offline export and Rust builder guide](native/whisper-builder/README.md).
-Mount the trusted ONNX bundle read-only in the builder, give it write access
-to a separate engine cache, and mount only that cache read-only in the
-[server](native/whisper-server/README.md). Both containers need the same
-GPU. The Rust server requires a prepared mel kernel and never builds files
-at startup. Keep the 1.5.0 pair and its original volume for rollback.
+The opt-in [native Compose file](docker-compose-native.yaml) builds a
+model-specific image and a shared [Rust server](native/whisper-server/README.md).
+Use the same environment for each invocation. The separate project and
+volume keep the 1.5.0 pair available on its original port.
+
+```sh
+export MODEL=base.en COMPUTE_TYPE=float16 GPU_ID=0 WHISPER_PORT=10301
+docker compose -f docker-compose-native.yaml up --build -d
+docker compose -f docker-compose-native.yaml logs engine-builder wyoming-whisper-trt
+```
+
+The build host needs network access to download weights and dependencies.
+A CPU-only export stage uses Python and ModelOpt. Only the verified ONNX
+bundle and native libraries and binaries go into the final builder. The
+builder container has no network access. It compiles on the selected GPU
+and exits after preparing a checkpoint and mel kernel. The server mounts
+that volume read-only and loads the plans and kernel before listening.
+Check the model, precision, GPU and TensorRT version in its startup log.
+Run `up --build` again after changing the model or precision. The preview
+supports FP16 and FP32 bundles. Use the released pair for INT8 export,
+simple decoding or graph-free inference.
+
+To upgrade without recompiling trusted 1.5.0 plans, follow the
+[checkpoint-only instructions](native/whisper-builder/README.md#upgrade-an-existing-150-checkpoint).
+To roll back a parallel trial, switch clients back to the previous endpoint
+and run `docker compose -f docker-compose-native.yaml down`. Keep the old
+volume until you have verified your own recordings.
+
+### Kubernetes preview
+
+Build the model-specific `bundled` target on a build host, then transfer it
+and the server image to your private registry or import them on the GPU
+node. Pin the resulting digests in a separate copy of the
+[deployment example](examples/whisper-kubernetes.yaml). The example's
+published tags refer to the released Python pair. Change the workload,
+selector, Service and PVC names for a parallel trial.
+
+```sh
+docker build -f native/whisper-builder/Dockerfile --target bundled \
+  --build-arg MODEL=base.en --build-arg COMPUTE_TYPE=float16 -t whisper-base-en:builder .
+docker build -f native/whisper-server/Dockerfile --target runtime -t whisper-native:server .
+docker run --rm --network none --read-only whisper-base-en:builder \
+  --check-bundle --model base.en --compute-type float16
+```
+
+Set `MODEL=base.en` and `COMPUTE_TYPE=float16` in both containers for
+these images. Retain the example's initContainer arguments and GPU
+reservations. Mount the same PVC writable in the initContainer and
+read-only in the server. Do not add a second `--bundle` option. The bundled
+entrypoint already selects its embedded directory. Keep both containers
+on the same physical GPU.
 
 ## Docker Compose
 
