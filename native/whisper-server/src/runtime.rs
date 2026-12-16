@@ -10,14 +10,15 @@ use std::{
     ptr::{null_mut, NonNull},
 };
 use whisper_text::Tokenizer;
-use wtrt::Checkpoint;
+use wtrt::{Checkpoint, Manifest};
 
 type Ptr = *mut c_void;
 unsafe extern "C" {
+    fn trt_device_identity(gpu: *mut c_char, len: usize, sm: *mut i32, trt: *mut i32) -> bool;
     fn trt_open() -> Ptr;
     fn trt_close(r: Ptr);
     fn trt_load(r: Ptr, i: i32, data: *const u8, n: usize) -> bool;
-    fn trt_prepare(r: Ptr, stream: *mut Ptr, sm: *mut i32) -> bool;
+    fn trt_prepare(r: Ptr, stream: *mut Ptr) -> bool;
     fn trt_bind(
         r: Ptr,
         i: i32,
@@ -52,6 +53,36 @@ unsafe extern "C" {
     fn cudaEventSynchronize(event: Ptr) -> i32;
     fn cudaEventDestroy(event: Ptr) -> i32;
     fn cudaGetErrorString(code: i32) -> *const c_char;
+}
+pub struct DeviceIdentity {
+    pub name: String,
+    pub sm: u32,
+    pub tensorrt: String,
+}
+impl DeviceIdentity {
+    pub fn detect() -> Result<Self> {
+        let mut name = [0; 256];
+        let mut sm = 0;
+        let mut version = [0; 4];
+        // SAFETY: the adapter writes at most len bytes and four version numbers.
+        ensure!(
+            unsafe {
+                trt_device_identity(name.as_mut_ptr(), name.len(), &mut sm, version.as_mut_ptr())
+            },
+            "cannot determine CUDA device and TensorRT runtime identity"
+        );
+        // SAFETY: on success the adapter supplies a NUL-terminated device name.
+        let name = unsafe { CStr::from_ptr(name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let [major, minor, patch, build] = version;
+        ensure!(!name.is_empty() && sm > 0, "invalid CUDA device identity");
+        Ok(Self {
+            name,
+            sm: sm.try_into()?,
+            tensorrt: format!("{major}.{minor}.{patch}.{build}"),
+        })
+    }
 }
 const H2D: i32 = 1;
 const D2H: i32 = 2;
@@ -218,11 +249,16 @@ impl Drop for Model {
     }
 }
 impl Model {
-    pub fn load(path: &Path) -> Result<Self> {
+    pub fn load(
+        path: &Path,
+        device: &DeviceIdentity,
+        validate: impl FnOnce(&Manifest) -> Result<()>,
+    ) -> Result<Self> {
         // SAFETY: the builder atomically publishes completed immutable archives.
         // As with the inspector, the mounted plan must not be modified in place.
         let map = unsafe { Mmap::map(&File::open(path)?)? };
         let ck = Checkpoint::from_bytes(&map)?;
+        validate(ck.manifest())?;
         let meta = &ck.manifest().meta;
         let d: Dims =
             serde_json::from_value(meta.get("dims").context("missing dimensions")?.clone())?;
@@ -261,14 +297,14 @@ impl Model {
                 map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed)?;
             }
         }
-        let (mut stream, mut sm) = (null_mut(), 0);
+        let mut stream = null_mut();
         ensure!(
-            unsafe { trt_prepare(r, &mut stream, &mut sm) },
+            unsafe { trt_prepare(r, &mut stream) },
             "failed to initialize contexts"
         );
         let mel = GpuMel::load(
             path.parent().context("no cache directory")?,
-            sm as u32,
+            device.sm,
             d.n_mels,
             false,
             stream,

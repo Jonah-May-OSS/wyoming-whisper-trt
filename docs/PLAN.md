@@ -562,9 +562,13 @@ Revisit the split when a Jetson is available for on-device checks.
 Keep the 1.5.0 pair available for rollback. Use the same Wyoming wire crate
 as GLaDOS. Keep model export separate from deployment.
 
-- [ ] **T1 — Server.** Resolve prepared checkpoints from deployment settings,
+- [x] **T1 — Server.** Resolve prepared checkpoints from deployment settings,
   validate the requested engine before binding and serve from a read-only
   cache. Check startup failures, real Wyoming speech, parity and image contents.
+  On an RTX 4080 the read-only base.en FP16 server matched all 120 timed
+  reference transcripts across four fixtures. Summed p50 fell 33.2 to 30.2 ms,
+  RSS 308 to 264 MiB. Load rose 0.584 to 0.666 s and three fixture p99s rose.
+  Missing cache failed before bind. The image scan and 30 TCP requests passed.
 - [ ] **T2 — Offline export.** Stage the four graphs, external weights,
   positional array and build metadata with checksums. Check the bundle against
   the reference export, including dynamic shapes and builder flags.

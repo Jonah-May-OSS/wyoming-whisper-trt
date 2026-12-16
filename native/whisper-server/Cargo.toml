@@ -17,7 +17,7 @@ serde = { version = "1", features = ["derive"] }
 whisper-text = { path = "../whisper-text" }
 wtrt = { path = "../wtrt" }
 wyoming-wire = { path = "../wyoming-wire" }
-zip = { version = "6", default-features = false, features = ["deflate"] }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 cc = "1"

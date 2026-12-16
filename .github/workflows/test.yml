@@ -44,6 +44,10 @@ jobs:
           docker buildx build -f native/whisper-server/Dockerfile --target tests --output type=cacheonly .
           docker build -f native/whisper-server/Dockerfile --target runtime -t whisper-native:ci .
           docker run --rm whisper-native:ci --help
+          docker run --rm --entrypoint sh whisper-native:ci -ec '
+            test -z "$(find /usr /opt \( -name "python*" -o -name "libpython*" -o -name "*.py" -o -name "libnvrtc*" -o -name "libnvinfer.so*" \) -print -quit)"
+            ldd /usr/local/bin/whisper-server | grep "libcudart.so.13 => /"
+            test -s /opt/nvidia/libnvinfer_lean.so.11'
 
   # The fast gate: the whole suite minus the GPU-marked tests, on a hosted
   # runner, against the pinned requirements. Fails the PR before the expensive

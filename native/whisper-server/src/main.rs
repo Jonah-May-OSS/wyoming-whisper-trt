@@ -1,28 +1,65 @@
 mod bench;
+mod checkpoint;
 mod mel;
 mod runtime;
 mod server;
 use anyhow::{ensure, Context, Result};
+use checkpoint::{ComputeType, Loaded, Selection};
 use clap::Parser;
-use runtime::Model;
 use std::{path::PathBuf, sync::mpsc, time::Instant};
 
+fn version() -> &'static str {
+    include_str!("../../../wyoming_whisper_trt/VERSION").trim()
+}
+
 #[derive(Parser)]
-#[command(about = "Serve a verified Whisper TensorRT checkpoint", version)]
+#[command(about = "Serve a verified Whisper TensorRT checkpoint", version = version())]
 struct Args {
+    /// Load this checkpoint instead of resolving a deployment cache.
     #[arg(long, env = "CHECKPOINT")]
-    checkpoint: PathBuf,
-    #[arg(long, default_value = "tcp://0.0.0.0:10300")]
+    checkpoint: Option<PathBuf>,
+    #[arg(long, env = "URI", default_value = "tcp://0.0.0.0:10300")]
     uri: String,
     #[arg(long, env = "LANGUAGE", default_value = "auto")]
     language: String,
     #[arg(long, env = "INITIAL_PROMPT")]
     initial_prompt: Option<String>,
-    #[arg(long, env = "MODEL", default_value = "base.en")]
-    model: String,
-    #[arg(long, default_value_t = 0.6)]
+    /// Whisper model name. Defaults to base when resolving a deployment cache.
+    #[arg(long, env = "MODEL")]
+    model: Option<String>,
+    /// Engine cache directory. Defaults to /data.
+    #[arg(long, env = "DATA_DIR")]
+    data_dir: Vec<PathBuf>,
+    /// Engine cache directory override, as in the Python deployment.
+    #[arg(long)]
+    download_dir: Option<PathBuf>,
+    /// Checkpoint precision. Defaults to float16 when resolving a deployment cache.
+    #[arg(long, env = "COMPUTE_TYPE", value_enum)]
+    compute_type: Option<ComputeType>,
+    #[arg(long, env = "DECODER_MODE", default_value = "kv")]
+    decoder_mode: String,
+    /// Select a checkpoint built with this workspace budget in MiB.
+    #[arg(long)]
+    max_workspace_mb: Option<u64>,
+    /// Graph-free decoding is unavailable.
+    #[arg(long)]
+    no_cuda_graphs: bool,
+    /// Decoding without the prefill engine is unavailable.
+    #[arg(long)]
+    no_prefill_engine: bool,
+    /// Python log format strings are unavailable.
+    #[arg(long)]
+    log_format: Option<String>,
+    /// Log the cache lookup before loading a checkpoint.
+    #[arg(long)]
+    debug: bool,
+    #[arg(long, env = "NO_SPEECH_THRESHOLD", default_value_t = 0.6)]
     no_speech_threshold: f64,
-    #[arg(long = "silence-threshold", default_value_t = 0.005)]
+    #[arg(
+        long = "silence-threshold",
+        env = "SILENCE_THRESHOLD",
+        default_value_t = 0.005
+    )]
     silence_rms_threshold: f64,
     #[arg(long)]
     streaming: bool,
@@ -41,11 +78,40 @@ fn main() -> Result<()> {
         args.no_speech_threshold >= 0.0 && (0.0..=1.0).contains(&args.silence_rms_threshold),
         "invalid threshold"
     );
+    ensure!(
+        args.decoder_mode != "simple",
+        "--decoder-mode simple requires decoding without the prefill engine; use --decoder-mode kv"
+    );
+    ensure!(
+        args.decoder_mode == "kv",
+        "unsupported --decoder-mode {:?}; use kv",
+        args.decoder_mode
+    );
+    ensure!(!args.no_cuda_graphs, "--no-cuda-graphs is unsupported");
+    ensure!(
+        !args.no_prefill_engine,
+        "--no-prefill-engine is unsupported"
+    );
+    ensure!(args.log_format.is_none(), "--log-format is unsupported");
+    let selection = Selection {
+        checkpoint: args.checkpoint,
+        directory: args
+            .download_dir
+            .or_else(|| args.data_dir.into_iter().next())
+            .unwrap_or_else(|| PathBuf::from("/data")),
+        model: args.model.map(|name| name.to_lowercase()),
+        compute_type: args.compute_type,
+        workspace_mb: args.max_workspace_mb,
+        debug: args.debug,
+    };
+    selection.validate()?;
     if let Some(out) = args.out {
-        let mut model = Model::load(&args.checkpoint)?;
+        let Loaded {
+            mut model, path, ..
+        } = selection.load()?;
         // The parity child matches transcribe() with its no-speech gate disabled.
         return bench::run(
-            &args.checkpoint,
+            &path,
             start.elapsed().as_secs_f64(),
             &args.clips,
             args.runs,
@@ -65,8 +131,10 @@ fn main() -> Result<()> {
     std::thread::Builder::new()
         .name("inference".into())
         .spawn(move || {
-            let mut model = match Model::load(&args.checkpoint) {
-                Ok(model) => model,
+            let Loaded {
+                mut model, name, ..
+            } = match selection.load() {
+                Ok(loaded) => loaded,
                 Err(e) => {
                     let _ = ready.send(Err(e));
                     return;
@@ -82,7 +150,7 @@ fn main() -> Result<()> {
                     .map(|s| s.to_string())
                     .collect()
             };
-            if ready.send(Ok(languages)).is_err() {
+            if ready.send(Ok((name, languages))).is_err() {
                 return;
             }
             for (req, reply) in rx {
@@ -94,12 +162,12 @@ fn main() -> Result<()> {
                 ));
             }
         })?;
-    let languages = status.recv().context("worker failed at startup")??;
+    let (model, languages) = status.recv().context("worker failed at startup")??;
     eprintln!("Loaded in {:?}", start.elapsed());
     let settings = server::Settings {
-        model: args.model,
+        model,
         languages,
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: version().into(),
         streaming: args.streaming,
         language: args.language,
         initial_prompt: args.initial_prompt,
