@@ -3,10 +3,17 @@ permissions:
   contents: write
   pull-requests: write
 
-on: [pull_request]
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   ruff:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@0c366fd6a839edf440554fa01a7085ccba70ac98
@@ -33,8 +40,8 @@ jobs:
         shell: bash
         env:
           CI_PUSH_TOKEN: ${{ secrets.CI_PUSH_TOKEN }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
         run: |
-          BRANCH="${{ github.event.pull_request.head.ref }}"
           if [ -z "$CI_PUSH_TOKEN" ]; then
             echo "CI_PUSH_TOKEN is not set. Using GITHUB_TOKEN; downstream workflows may not trigger from this push."
           fi
