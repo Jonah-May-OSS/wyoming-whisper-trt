@@ -82,7 +82,7 @@ fn compile(arch: u32) -> Result<Vec<u8>> {
 }
 
 fn path(dir: &Path, arch: u32) -> PathBuf {
-    let hash = format!("{:x}", Sha256::digest(SOURCE));
+    let hash = hex::encode(Sha256::digest(SOURCE));
     dir.join(format!("whisper-mel-sm{arch}-{}.cubin", &hash[..16]))
 }
 

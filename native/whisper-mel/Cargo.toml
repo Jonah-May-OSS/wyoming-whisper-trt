@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-libloading = "0.8"
-sha2 = "0.10"
+libloading = "0.9"
+hex = "0.4"
+sha2 = "0.11"
 tempfile = "3"

@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -103,17 +103,24 @@ impl Bundle {
         );
         let bytes = fs::read(manifest)?;
         let mut bundle: Self = serde_json::from_slice(&bytes)?;
-        bundle.digest = format!("{:x}", Sha256::digest(bytes));
+        bundle.digest = hex::encode(Sha256::digest(bytes));
         bundle.validate()?;
         for (name, digest) in &bundle.files {
             let path = safe_file(dir, name).with_context(|| format!("checking {name}"))?;
             let mut hash = Sha256::new();
+            let mut file = File::open(path)?;
+            ensure!(file.metadata()?.len() > 0, "empty {name}");
+            let mut buf = [0; 64 * 1024];
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => hash.update(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
             ensure!(
-                io::copy(&mut File::open(path)?, &mut hash)? > 0,
-                "empty {name}"
-            );
-            ensure!(
-                &format!("{:x}", hash.finalize()) == digest,
+                &hex::encode(hash.finalize()) == digest,
                 "checksum mismatch for {name}"
             );
         }

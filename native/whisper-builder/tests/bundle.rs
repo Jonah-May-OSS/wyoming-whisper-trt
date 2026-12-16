@@ -67,7 +67,7 @@ fn fixture(dir: &Path) -> Result<Value> {
         let path = dir.join(&file);
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(path, file.as_bytes())?;
-        manifest["files"][&file] = json!(format!("{:x}", Sha256::digest(file.as_bytes())));
+        manifest["files"][&file] = json!(hex::encode(Sha256::digest(file.as_bytes())));
     }
     fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
     Ok(manifest)
