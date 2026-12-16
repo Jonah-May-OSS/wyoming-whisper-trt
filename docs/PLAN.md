@@ -487,12 +487,23 @@ pod RSS/VRAM recorded vs today.
   include the GPU name as well as SM, so existing caches rebuild once. On glados-02
   the second base.en FP16 invocation took 0.32 s, left the checkpoint unchanged
   and imported no torch, torch2trt or Whisper. All six identity mismatch checks passed.
-- [ ] **T2 — Dockerfile targets**: `builder` (NGC TRT base, today's venv) and
+- [x] **T2 — Dockerfile targets**: `builder` (NGC TRT base, today's venv) and
   `runtime` (ubuntu:24.04 + runtime venv only, keeping the venv-python assertion).
-- [ ] **T3 — Compose** one-shot `engine-builder` service with
+  Done. Built both linux/amd64 targets. Docker reported 12.6 GB of compressed
+  content for the NGC builder and 195 MB for the Ubuntu 24.04 server (742 MB disk).
+  The isolated venv imported lean TRT without torch or full TRT. The server names
+  the builder and exits when the engine is absent.
+- [x] **T3 — Compose** one-shot `engine-builder` service with
   `depends_on: condition: service_completed_successfully`; example k8s manifest
   with the initContainer in `examples/`.
-- [ ] **T4 — CI** builds and pushes both images; README/DEPLOYMENT docs.
+  Done. Both Compose files pin the same GPU and share a named volume. A clean
+  RTX 4080 run built base.en FP16, started the server after builder success and
+  returned the expected lamp text 30/30 times. A second builder run reused the
+  checkpoint. The Kubernetes example passed a client dry run.
+- [x] **T4 — CI** builds and pushes both images; README/DEPLOYMENT docs.
+  Done. The release workflow builds and pushes both targets for linux/amd64 and
+  linux/arm64 under matching release tags. README.md and DEPLOYMENT.md cover the
+  volume, GPU selection, first build and upgrades. Publication awaits a release.
 - [ ] **T5 — Roll out** to the lab k3s and measure image size, pull time, startup,
   RSS, VRAM, latency vs today.
 

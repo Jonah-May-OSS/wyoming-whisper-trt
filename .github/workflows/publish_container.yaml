@@ -73,6 +73,12 @@ jobs:
         with:
           images: captnspdr/wyoming-whisper-trt
 
+      - name: Extract builder tags and labels
+        id: builder-meta
+        uses: docker/metadata-action@c3b064c6d7c32446d6bc214ea075f1caad2de35a
+        with:
+          images: captnspdr/wyoming-whisper-trt-builder
+
       - name: Prepare iGPU Tags
         id: prepare-igpu-tags
         shell: bash
@@ -95,12 +101,24 @@ jobs:
           echo "$IGPU_TAGS" >> $GITHUB_OUTPUT
           echo "EOF" >> $GITHUB_OUTPUT
 
+      - name: Build and Push dGPU Builder (multi-arch)
+        uses: docker/build-push-action@83bfd93ab480705a7b99a2ed02765137f5ab55ba
+        with:
+          context: .
+          file: ./Dockerfile
+          target: builder
+          tags: ${{ steps.builder-meta.outputs.tags }}
+          labels: ${{ steps.builder-meta.outputs.labels }}
+          platforms: linux/amd64,linux/arm64
+          outputs: type=image,push=true,compression=zstd,compression-level=3,force-compression=true
+
       - name: Build and Push dGPU Image (multi-arch)
         id: push-dgpu
         uses: docker/build-push-action@83bfd93ab480705a7b99a2ed02765137f5ab55ba
         with:
           context: .
           file: ./Dockerfile
+          target: runtime
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           platforms: linux/amd64,linux/arm64
