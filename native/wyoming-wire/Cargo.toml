@@ -1,0 +1,9 @@
+[package]
+name = "wyoming-wire"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Read and write Wyoming protocol events"
+
+[dependencies]
+serde_json = "1"

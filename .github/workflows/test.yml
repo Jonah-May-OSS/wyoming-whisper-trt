@@ -24,6 +24,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  native:
+    name: Rust prototypes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@0c366fd6a839edf440554fa01a7085ccba70ac98
+      - name: Check wire protocol and checkpoint reader
+        run: |
+          for crate in native/wyoming-wire native/wtrt; do
+            (
+              cd "$crate"
+              cargo fmt --check
+              cargo clippy --locked --all-targets -- -D warnings
+              cargo test --locked
+            )
+          done
+
   # The fast gate: the whole suite minus the GPU-marked tests, on a hosted
   # runner, against the pinned requirements. Fails the PR before the expensive
   # self-hosted job is ever queued.

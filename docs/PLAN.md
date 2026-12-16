@@ -21,8 +21,8 @@ freed is room for a larger model, which matters most on unified-memory Jetson.
 - Jetson/iGPU getting the *lean* runtime (JetPack ships its own TensorRT; see
   Phase 6, which only makes it torch-free if JetPack allows it).
 
-**Status:** Phase 5 is the final slimming phase for 1.5.0. Wyoming-GLaDOS follows.
-Phase 3 T2–T3 and Phase 6 are deferred.
+**Status:** Whisper 1.5.0 and GLaDOS 2.3.0 shipped. Phase 3 resumes for
+Whisper 2.0.0. Phase 6 still needs Jetson hardware.
 
 ### Baseline and measured potential (lab k3s pod, 12 GB sm89 GPU, TRT 11.5.0.63, base.en kv_graph fp16, 2026-12-14)
 
@@ -324,19 +324,12 @@ dependencies only; the slim images come in Phase 5). Check: the prototype passes
 `script/parity` against the Python runtime (identical text) and the benchmark
 script reproduces the table.
 
-**Deferred (2026-12-15).** T1 measured the original Python path. After the
-Wyoming-GLaDOS slimming work, repeat the breakdown on both slim servers before
-choosing a language or building a prototype. Any rewrite would ship in a new
-major version of the affected server.
-
-**Decide:**
-- **Rust or Go (or both).** TensorRT has only a C++ API, so either needs a thin C
-  shim (Rust via `cxx`/bindgen, Go via cgo). Recommend: measure the Python host
-  overhead first (T1); prototype in Rust only if that overhead is a material share
-  of latency, since the cgo per-call cost (~tens of ns to 100+ ns) eats into the very
-  savings being measured.
-- **What to prototype.** Recommend the hot path only (mel → encoder → decode loop
-  → detokenize, plus a bare Wyoming TCP handler), not the full server.
+**Resumed for 2.0.0.** Use Rust for both servers, sharing Wyoming framing
+with GLaDOS 3.0.0. Prioritize compressed image size and resident system RAM.
+Keep the Python releases for comparison. The slim base.en lamp run on the
+RTX 3050 took 16.61 ms p50 and 3.17 ms median process CPU in-process.
+The [host study](https://github.com/Jonah-May-OSS/wyoming-glados/pull/691)
+also measures the native GLaDOS inference floor.
 
 ### Tasks
 
@@ -361,8 +354,14 @@ major version of the affected server.
     3.0 GB; Python, numpy and cuda-python are ~100-150 MB of it. torch/triton
     (2.2 GB) are build-only and go in Phase 5. The NVIDIA libraries are the image
     floor for any language until Phase 4's lean runtime shrinks them.
-- [ ] **T2 — Prototype** (deferred, language undecided) against the shipped engines
-  and `manifest.json`.
+- [ ] **T2 — Prototype** Rust against the shipped engines and `manifest.json`.
+  - [x] Read and write bounded Wyoming frames for both services. Match Python
+    inline and detached JSON, binary payloads and partial reads.
+  - [x] Read version 1 checkpoints. The [Rust inspector](../native/README.md)
+    verified all four engines and the positional array on glados-02. The
+    base.en FP16 manifest matched Python on the 291 MiB artifact.
+  - [ ] Run mel, encoder, greedy decode and tokenization through a minimal
+    Wyoming handler. Compare transcripts with `script/parity` before T3.
 - [ ] **T3 — Benchmark** both under the same clips/runs, ABAB order, and write the
   comparison with a go/no-go recommendation.
 
@@ -538,5 +537,4 @@ Revisit the split when a Jetson is available for on-device checks.
 
 ## Deferred
 
-- Phase 3 T2–T3 — revisit Rust/Go after Wyoming-GLaDOS. Any port is a major release.
 - Phase 6 — Jetson/iGPU builder and runtime split, including on-device validation.
