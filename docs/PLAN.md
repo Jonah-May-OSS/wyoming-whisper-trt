@@ -360,7 +360,10 @@ also measures the native GLaDOS inference floor.
   - [x] Read version 1 checkpoints. The [Rust inspector](../native/README.md)
     verified all four engines and the positional array on glados-02. The
     base.en FP16 manifest matched Python on the 291 MiB artifact.
-  - [ ] Run mel, encoder, greedy decode and tokenization through a minimal
+  - [x] Port output token decoding. The Rust tables matched Python in 156,916
+    cases. The standalone decoder used 2.32 MiB RSS for the lamp transcript.
+    Loading the Python tokenizer added 28.65 MiB including prompt encoding.
+  - [ ] Run mel, encoder, greedy decode and prompt encoding through a minimal
     Wyoming handler. Compare transcripts with `script/parity` before T3.
 - [ ] **T3 — Benchmark** both under the same clips/runs, ABAB order, and write the
   comparison with a go/no-go recommendation.

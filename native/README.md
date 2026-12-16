@@ -10,8 +10,12 @@ perform inference. Each directory has a lockfile and runs independently.
 - [wtrt](wtrt/README.md) inspects existing Whisper engine archives. Only
   map completed files that stay immutable while open. CRCs detect damage
   but do not authenticate downloaded plans.
+- [whisper-text](whisper-text/src/lib.rs) turns output token IDs into text.
+  Its build script packs the same two vocabulary files into read-only byte
+  and offset tables. No rank hash map is needed for decoding. Initial
+  prompt encoding still requires BPE.
 
-From either crate, run `cargo fmt --check`,
+From each crate, run `cargo fmt --check`,
 `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked`.
 For a Python interoperability check, use
 `cargo run --locked --example relay` from wyoming-wire with binary Wyoming
@@ -26,6 +30,26 @@ Unicode text and describe through the Rust relay. All event types, data
 and payloads matched. The stripped Linux amd64 checkpoint inspector was
 711,592 bytes. Its JSON matched the full manifest read by Python from
 the base.en FP16 checkpoint built for the RTX 3050 with TensorRT 11.5.0.63.
+
+### Transcript decoding
+
+From the repository root, build and compare the decoder using the project
+virtual environment. The check needs no GPU.
+
+```sh
+cargo build --release --locked --manifest-path native/whisper-text/Cargo.toml --example decode
+PYTHONPATH=. .venv/bin/python native/whisper-text/check.py native/whisper-text/target/release/examples/decode
+```
+
+On glados-02 all 156,916 comparisons passed across English and both
+multilingual configurations. They cover every vocabulary ID, markers,
+concatenated rank batches and partial Unicode sequences. In a fresh
+1.5.0 container process, loading the English tokenizer and encoding the
+lamp text raised RSS from 29.50 to 58.15 MiB after GC and malloc_trim.
+The stripped Rust example used 2.32 MiB RSS decoding the same IDs and
+2.66 MiB after visiting every English rank. These /proc smaps_rollup
+measurements compare an incremental full tokenizer with a standalone
+decoder. A full server still needs prompt encoding and GPU execution.
 
 ## Builder experiment
 

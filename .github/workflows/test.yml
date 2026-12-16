@@ -29,9 +29,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@0c366fd6a839edf440554fa01a7085ccba70ac98
-      - name: Check wire protocol and checkpoint reader
+      - name: Check Rust crates
         run: |
-          for crate in native/wyoming-wire native/wtrt; do
+          for crate in native/wyoming-wire native/wtrt native/whisper-text; do
             (
               cd "$crate"
               cargo fmt --check
@@ -96,6 +96,11 @@ jobs:
         run: |
           chmod +x script/setup
           ./script/setup --dev
+
+      - name: Compare native transcript decoding with Python
+        run: |
+          cargo build --locked --manifest-path native/whisper-text/Cargo.toml --example decode
+          PYTHONPATH=. .venv/bin/python native/whisper-text/check.py native/whisper-text/target/debug/examples/decode
 
       # No GPU here, so the CUDA-marked tests skip. -ra prints the skip reasons,
       # which is how a test that silently stopped running gets noticed.
