@@ -200,10 +200,21 @@ pub struct Model {
     positions: Device,
     position: Device,
     captured: bool,
+    step_times: Option<Vec<std::time::Duration>>,
 }
 impl Drop for Model {
     fn drop(&mut self) {
         let _ = sync(self.stream);
+        if let Some(times) = &mut self.step_times {
+            times.sort_unstable();
+            if let Some(median) = times.get(times.len() / 2) {
+                eprintln!(
+                    "decode issue p50 {:.2} us ({} calls)",
+                    median.as_secs_f64() * 1e6,
+                    times.len()
+                );
+            }
+        }
     }
 }
 impl Model {
@@ -292,6 +303,7 @@ impl Model {
             sot: Device::new(d.n_vocab * 4)?,
             dims: d,
             captured: false,
+            step_times: std::env::var_os("WHISPER_PROFILE_STEPS").map(|_| Vec::new()),
         };
         m.bind_static()?;
         Ok(m)
@@ -514,7 +526,13 @@ impl Model {
             }
             let index = out.len() - 1;
             while issued < index + 2 && n + issued < d.n_text_ctx {
+                let start = self.step_times.as_ref().map(|_| std::time::Instant::now());
                 self.issue(n + issued, issued)?;
+                if let (Some(start), Some(times)) = (start, &mut self.step_times) {
+                    if times.len() < 100_000 {
+                        times.push(start.elapsed());
+                    }
+                }
                 issued += 1;
             }
             token = self.slots[index % 2].collect()?;

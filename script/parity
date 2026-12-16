@@ -179,6 +179,17 @@ def _run_single(args: argparse.Namespace) -> int:
         args.model, path=args.single, build=False, language=args.language
     )
     load_s = time.perf_counter() - t0
+    step_times: list[float] = []
+    if os.environ.get("WHISPER_PROFILE_STEPS"):
+        decoder = model.decoder
+        issue = decoder.issue
+
+        def profile_issue() -> None:
+            start = time.perf_counter()
+            issue()
+            step_times.append(time.perf_counter() - start)
+
+        decoder.issue = profile_issue
 
     clips: dict[str, Any] = {}
     for clip in args.clips:
@@ -204,6 +215,11 @@ def _run_single(args: argparse.Namespace) -> int:
             "cpu_ms": cpu_ms,
         }
 
+    if step_times:
+        print(
+            f"decode issue p50 {statistics.median(step_times) * 1e6:.2f} us ({len(step_times)} calls)",
+            file=sys.stderr,
+        )
     rss, hwm = _meminfo()
     payload = {
         "ckpt": str(args.single),

@@ -375,8 +375,12 @@ also measures the native GLaDOS inference floor.
     The native server matched every fixture on base.en and multilingual base
     with the same FP16 engines on the RTX 3050. Prompt encoding matched 10,543
     Python cases. Streaming, two clients and silence passed over TCP.
-- [ ] **T3 — Benchmark** both under the same clips/runs, ABAB order, and write the
+- [x] **T3 — Benchmark** both under the same clips/runs, ABAB order, and write the
   comparison with a go/no-go recommendation.
+  [RTX 3050 results](benchmarks/rust-2.0.md) support continuing the port.
+  Across two 100-request blocks per server, median Wyoming latency fell
+  from 17.76 to 16.36 ms and RSS from 284 to 228 MiB. The amd64 compressed
+  image fell from 154 to 45.8 MB. Keep the Python builder for now.
 
 ### Close recap
 
