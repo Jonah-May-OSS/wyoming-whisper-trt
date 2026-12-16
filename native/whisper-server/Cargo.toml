@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
-libloading = "0.8"
+libloading = "0.9"
 hound = "3.5"
 libc = "0.2"
 memmap2 = "0.9"
