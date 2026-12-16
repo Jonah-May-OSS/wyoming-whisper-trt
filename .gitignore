@@ -9,6 +9,7 @@ tmp/
 build
 htmlcov
 
+/torch2trt/
 /.venv/
 /venv/
 .mypy_cache/

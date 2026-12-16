@@ -6,9 +6,8 @@
 !native/whisper-mel/**
 !native/wtrt/
 !native/wtrt/**
-!whisper_trt/
-!whisper_trt/*.py
-!whisper_trt/assets/
-!whisper_trt/assets/mel.cu
+!native/assets/
+!native/assets/mel.cu
+!native/assets/LICENSE-Whisper
 **/target/
 **/.git/

@@ -6,7 +6,5 @@
 !native/*/Cargo.*
 !native/*/build.rs
 !native/whisper-server/trt.cpp
-!whisper_trt/
-!whisper_trt/assets/
-!whisper_trt/assets/**
-!wyoming_whisper_trt/VERSION
+!native/assets/**
+!VERSION

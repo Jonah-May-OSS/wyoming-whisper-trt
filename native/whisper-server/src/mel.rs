@@ -21,9 +21,9 @@ const FRAMES: usize = WINDOW / HOP;
 const STRIDE: usize = (WINDOW + N_FFT / 2).div_ceil(HOP);
 const BLOCK: u32 = 256;
 const FRAMES_PER_BLOCK: u32 = 16;
-// First 16 hex digits of sha256(whisper_trt.gpu_mel._SOURCE).
+// First 16 hex digits of the SHA-256 digest of native/assets/mel.cu.
 const KERNEL_ID: &str = "8cdd03f113806046";
-const FILTERS: &[u8] = include_bytes!("../../../whisper_trt/assets/mel_filters.npz");
+const FILTERS: &[u8] = include_bytes!("../../assets/mel_filters.npz");
 
 fn tables() -> Vec<f32> {
     // Only 400 distinct angles. Reduce in integers before evaluating in f64.

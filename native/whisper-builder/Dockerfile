@@ -25,7 +25,7 @@ WORKDIR /src/native/whisper-builder
 
 FROM dev AS build
 COPY native/ /src/native/
-COPY whisper_trt/assets/mel.cu /src/whisper_trt/assets/
+
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/native/whisper-builder/target \
     cargo build --locked --release --features tensorrt && cp target/release/whisper-builder /usr/local/bin/
 
@@ -34,34 +34,14 @@ RUN rustup component add rustfmt clippy
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/native/whisper-builder/target \
     cargo fmt --check && cargo clippy --locked --all-targets --features tensorrt -- -D warnings && cargo test --locked --features tensorrt
 
-FROM debian:bookworm-slim AS compiler
+FROM debian:bookworm-slim AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 RUN rm -f /usr/share/gdb/auto-load/usr/lib/*/libstdc++*.py && rm -rf /usr/share/gcc/python
 ARG SP=/usr/src/wyoming-whisper-trt/.venv/lib/python3.12/site-packages
 ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility LD_LIBRARY_PATH=/opt/nvidia
 COPY --from=build /opt/nvidia/ /opt/nvidia/
 COPY --from=vendor ${SP}/tensorrt_libs/libnvinfer_builder_resource* ${SP}/tensorrt_libs/libnvinfer_plugin.so.11 ${SP}/nvidia/cu13/lib/libnvrtc*.so* /opt/nvidia/
 COPY --from=build /usr/local/bin/whisper-builder /usr/local/bin/
+COPY native/assets/LICENSE-Whisper /usr/share/doc/whisper/LICENSE
 RUN whisper-builder --help && ! command -v python3
 ENTRYPOINT ["/usr/local/bin/whisper-builder"]
-
-# Export once on the build host. Neither final target contains the exporter.
-FROM vendor AS export
-WORKDIR /usr/src/wyoming-whisper-trt
-COPY whisper_trt/ ./whisper_trt/
-ARG MODEL=base
-ARG COMPUTE_TYPE=float16
-RUN --mount=type=cache,target=/root/.cache/whisper,sharing=locked \
-    OMP_NUM_THREADS=4 PYTHONHASHSEED=0 .venv/bin/python -m whisper_trt.export_onnx \
-    --model "$MODEL" --compute-type "$COMPUTE_TYPE" /bundle
-
-# A model-specific image can initialize an offline GPU node without a second mount.
-FROM compiler AS bundled
-COPY --from=export /bundle/ /opt/whisper/bundle/
-ARG MODEL=base
-ARG COMPUTE_TYPE=float16
-RUN --network=none whisper-builder --bundle /opt/whisper/bundle --check-bundle \
-    --model "$MODEL" --compute-type "$COMPUTE_TYPE"
-ENTRYPOINT ["/usr/local/bin/whisper-builder", "--bundle", "/opt/whisper/bundle"]
-
-# Default target for separately staged bundles and existing checkpoints.
-FROM compiler AS builder

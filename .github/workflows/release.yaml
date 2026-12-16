@@ -28,52 +28,45 @@ jobs:
       - name: Extract version from branch name
         run: |
           VERSION=${GITHUB_REF#refs/heads/release/}
-          # This value becomes a git tag, a GitHub milestone lookup and the
-          # version setuptools parses out of the VERSION file, so a branch
-          # named release/whatever must fail here rather than three steps
-          # later. Kept in sync with tests/test_version.py, which checks the
-          # pattern against the versions actually released so far.
+          # The Git tag, milestone and Wyoming version must agree.
           VERSION_PATTERN='^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?$'
           if ! printf '%s' "$VERSION" | grep -Eq "$VERSION_PATTERN"; then
             echo "::error::Branch release/$VERSION does not name a release version"
             exit 1
           fi
-          echo "VERSION=$VERSION" >> $GITHUB_ENV
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
-      # wyoming_whisper_trt/VERSION is read at import time and shipped in the
-      # package, and main carries a placeholder rather than a number anyone has
-      # to remember to bump -- so the release branch is where the real version
-      # gets written. It has to be committed, not just written: the container
-      # workflow builds from the published tag, which is how 1.2.0, 1.2.1 and
-      # 1.2.2 all shipped calling themselves 1.1.0.
-      #
-      # Pushed with GITHUB_TOKEN on purpose. The same push made with
-      # PERSONAL_GITHUB_TOKEN would match this workflow's own release/* push
-      # trigger and start a second run of it; pushes authenticated with
-      # GITHUB_TOKEN do not trigger workflows.
+      # Rust embeds VERSION at compile time. Commit it before tagging.
       - name: Write the release version into the package
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          if [ "$(cat wyoming_whisper_trt/VERSION)" = "$VERSION" ]; then
+          if [ "$(cat VERSION)" = "$VERSION" ]; then
             echo "VERSION already reads $VERSION; nothing to commit."
             exit 0
           fi
-          printf '%s\n' "$VERSION" > wyoming_whisper_trt/VERSION
-          git commit wyoming_whisper_trt/VERSION -m "chore(release): set the package version to $VERSION"
+          printf '%s\n' "$VERSION" > VERSION
+          git commit VERSION -m "chore(release): set the package version to $VERSION"
           git push origin "HEAD:${GITHUB_REF#refs/heads/}"
 
       # GitReleaseManager derives the tag from the milestone name, but it does
-      # not tag this branch -- on the first 1.3.0 attempt it tagged the default
-      # branch instead, so the tag named the commit from *before* the step
-      # above and carried the 0.0.0.dev0 placeholder into the image. Creating
-      # the tag here settles which commit it names; the create step below finds
-      # it already present and hangs the release off it rather than cutting its
-      # own.
+      # not necessarily tag this branch - it can tag the default branch
+      # instead, which would name the commit from *before* the step above and
+      # carry the placeholder into the image. Creating the tag here settles
+      # which commit it names; the create step below finds it already present
+      # and hangs the release off it rather than cutting its own.
       - name: Tag the release at the version commit
         run: |
-          existing=$(git ls-remote --tags origin "refs/tags/$VERSION" | cut -f1)
-          if [ -n "$existing" ]; then
+          existing_obj=$(git ls-remote --tags origin "refs/tags/$VERSION" | cut -f1)
+          if [ -n "$existing_obj" ]; then
+            # `git tag -a` below makes an annotated tag, and ls-remote reports
+            # the tag *object* for one, never the commit it points at - so
+            # comparing that value to HEAD can never match, and every re-run
+            # of this workflow would die claiming the tag names a different
+            # commit. Peel it. A lightweight tag has no ^{} line and its
+            # object is the commit already.
+            existing=$(git ls-remote --tags origin "refs/tags/$VERSION^{}" | cut -f1)
+            [ -n "$existing" ] || existing="$existing_obj"
             if [ "$existing" = "$(git rev-parse HEAD)" ]; then
               echo "Tag $VERSION already names this commit."
               exit 0
@@ -85,13 +78,13 @@ jobs:
           git push origin "refs/tags/$VERSION"
 
       # Assert the artifact rather than trusting the steps that produced it.
-      # Everything downstream -- the zip, the release, the container image --
-      # is built from this tag, so if it does not carry the right version the
+      # Everything downstream - the zip, the release, the container image - is
+      # built from this tag, so if it does not carry the right version the
       # release is wrong and should fail here rather than ship.
       - name: Verify the tag carries the release version
         run: |
-          git fetch --quiet --force origin "refs/tags/$VERSION:refs/tags/$VERSION"
-          tagged=$(git show "$VERSION:wyoming_whisper_trt/VERSION")
+          git fetch --quiet origin "refs/tags/$VERSION:refs/tags/$VERSION"
+          tagged=$(git show "$VERSION:VERSION")
           if [ "$tagged" != "$VERSION" ]; then
             echo "::error::Tag $VERSION carries version '$tagged'"
             exit 1
@@ -99,7 +92,7 @@ jobs:
           echo "Tag $VERSION carries version $tagged."
 
       - name: Zip Release
-        run: zip -x '*.git*' -r release.zip .
+        run: git archive --format=zip --output=release.zip "$VERSION"
 
       - name: Install GitReleaseManager
         uses: gittools/actions/gitreleasemanager/setup@40f115e87851d46e8924ae3aa57f006b0e84268c

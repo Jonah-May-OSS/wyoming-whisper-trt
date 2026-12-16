@@ -1,43 +1,50 @@
+# Use matching published Rust images. See DEPLOYMENT.md for source builds.
+name: whisper-native
 x-gpu: &gpu
-  deploy:
-    resources:
-      reservations:
-        devices:
-          - driver: nvidia
-            device_ids: ["${GPU_ID:-0}"]
-            capabilities: [gpu]
-  volumes:
-    - engines:${DATA_DIR:-/data}
+  resources:
+    reservations:
+      devices:
+        - driver: nvidia
+          device_ids: ["${GPU_ID:-0}"]
+          capabilities: [gpu]
 
 services:
   engine-builder:
-    <<: *gpu
-    image: captnspdr/wyoming-whisper-trt-builder:${TAG:-latest}
+    image: captnspdr/wyoming-whisper-trt-builder:${TAG:-2.0.0}
     command:
       - --model
       - "${MODEL:-base}"
-      - --data-dir
-      - "${DATA_DIR:-/data}"
       - --compute-type
       - "${COMPUTE_TYPE:-float16}"
+      - --data-dir
+      - "${DATA_DIR:-/data}"
+    deploy: *gpu
+    volumes:
+      - "native-engines:${DATA_DIR:-/data}"
     restart: "no"
 
   wyoming-whisper-trt:
-    <<: *gpu
-    image: captnspdr/wyoming-whisper-trt:${TAG:-latest}
+    image: captnspdr/wyoming-whisper-trt:${TAG:-2.0.0}
     depends_on:
       engine-builder:
         condition: service_completed_successfully
+    deploy: *gpu
+    volumes:
+      - "native-engines:${DATA_DIR:-/data}:ro"
+    read_only: true
     ports:
-      - "10300:10300"
-    restart: unless-stopped
+      - "${WHISPER_PORT:-10300}:10300"
     environment:
       MODEL: "${MODEL:-base}"
+      COMPUTE_TYPE: "${COMPUTE_TYPE:-float16}"
       LANGUAGE: "${LANGUAGE:-auto}"
       URI: "${URI:-tcp://0.0.0.0:10300}"
       DATA_DIR: "${DATA_DIR:-/data}"
-      COMPUTE_TYPE: "${COMPUTE_TYPE:-float16}"
       DECODER_MODE: "${DECODER_MODE:-kv}"
+      INITIAL_PROMPT: "${INITIAL_PROMPT:-}"
+      SILENCE_THRESHOLD: "${SILENCE_THRESHOLD:-0.005}"
+      NO_SPEECH_THRESHOLD: "${NO_SPEECH_THRESHOLD:-0.6}"
+    restart: unless-stopped
 
 volumes:
-  engines:
+  native-engines:

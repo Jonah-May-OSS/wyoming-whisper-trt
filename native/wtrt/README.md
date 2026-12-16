@@ -1,6 +1,6 @@
 # Whisper TRT checkpoint reader
 
-This Rust 2021 crate reads the version 1 `.wtrt` files produced by [`whisper_trt.ckpt`](../../whisper_trt/ckpt.py). It checks the ZIP and manifest, including ZIP64 headers, member names, offsets, and engine sizes. Engine plans and `.npy` members borrow directly from the source buffer or file mapping.
+This Rust 2021 crate reads the version 1 `.wtrt` files produced by the [Rust engine builder](../whisper-builder/README.md) and compatible 1.5.0 builders. It checks the ZIP and manifest, including ZIP64 headers, member names, offsets, and engine sizes. Engine plans and `.npy` members borrow directly from the source buffer or file mapping.
 
 From this directory, run the CLI to verify every listed payload's CRC32 and print the manifest as JSON.
 

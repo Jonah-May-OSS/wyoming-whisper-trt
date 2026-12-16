@@ -9,7 +9,7 @@ use clap::Parser;
 use std::{path::PathBuf, sync::mpsc, time::Instant};
 
 fn version() -> &'static str {
-    include_str!("../../../wyoming_whisper_trt/VERSION").trim()
+    include_str!("../../../VERSION").trim()
 }
 
 #[derive(Parser)]

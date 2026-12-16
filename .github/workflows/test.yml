@@ -6,12 +6,8 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, closed]
     branches: [ main ]
-    # Deliberately short. 'tests/**' used to be ignored, which meant a PR that
-    # only touched tests ran no tests at all; '.github/**' was ignored, which
-    # meant a change to this file could not be validated by this file.
     paths-ignore:
       - '.vscode/**'
-      - 'examples/**'
       - '**/*.md'
       - 'renovate.json'
   push:
@@ -42,9 +38,17 @@ jobs:
       - uses: actions/checkout@0c366fd6a839edf440554fa01a7085ccba70ac98
       - name: Free space for the TensorRT build libraries
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift
+      - name: Validate deployment manifests
+        run: |
+          docker compose -f docker-compose.yaml config --quiet
+          docker compose -f docker-compose-github.yaml config --quiet
+          bash -n script/check-native-gpu.sh
       - name: Check Rust crates
         run: |
-          for crate in native/wyoming-wire native/wtrt native/whisper-text native/whisper-mel; do
+          for manifest in native/*/Cargo.toml; do
+            crate="${manifest%/Cargo.toml}"
+            # These two crates need NVIDIA headers and run in their tests stages below.
+            case "$crate" in native/whisper-server|native/whisper-builder) continue ;; esac
             (
               cd "$crate"
               cargo fmt --check
@@ -71,298 +75,53 @@ jobs:
             test -z "$(find /usr /opt \( -name "python*" -o -name "libpython*" -o -name "*.py" \) -print -quit)"
             test -s /opt/nvidia/libnvrtc.so.13
             ldd /usr/local/bin/whisper-builder | grep "libnvonnxparser.so.11 => /"'
+          docker run --rm whisper-builder:ci --model tiny.en --check-bundle
 
-      - name: Check the offline deployment and model delivery
+      # The self-hosted runner can use CUDA directly but has no GPU Docker runtime.
+      # Send the exact binaries and libraries checked above, preserving symlinks.
+      - name: Pack Linux GPU test files
+        if: matrix.arch == 'amd64' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
         run: |
-          docker compose -f docker-compose-native.yaml config --quiet
-          docker build -f native/whisper-builder/Dockerfile --target bundled \
-            --build-arg MODEL=tiny.en -t whisper-bundled:ci .
-          docker run --rm --network none --read-only whisper-bundled:ci \
-            --check-bundle --model tiny.en --compute-type float16
-          docker run --rm --network none --entrypoint sh whisper-bundled:ci -ec '
-            test -z "$(find /usr /opt -name "*.py" -print -quit)"
-            ! command -v python3'
-
-  # The fast gate: the whole suite minus the GPU-marked tests, on a hosted
-  # runner, against the pinned requirements. Fails the PR before the expensive
-  # self-hosted job is ever queued.
-  #
-  # 3.14, matching the self-hosted job and [tool.ty.environment], so the two
-  # jobs cannot disagree about what they are testing. Note this is ahead of the
-  # runtime image, which its Ubuntu 24.04 base pins to python3.12: nothing in
-  # CI exercises the interpreter the container actually runs. Closing that
-  # means moving the image, not adding a second leg here.
-  unit_tests:
-    if: github.event.action != 'closed'
-    name: "Unit tests"
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@0c366fd6a839edf440554fa01a7085ccba70ac98
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/whisper-gpu"
+          docker build -f native/whisper-server/Dockerfile --target smoke -t whisper-smoke:ci .
+          cid=$(docker create whisper-smoke:ci /usr/local/bin/whisper-smoke)
+          docker cp "$cid:/usr/local/bin/whisper-smoke" "$RUNNER_TEMP/whisper-gpu/whisper-smoke"
+          docker rm "$cid"
+          docker run --rm --entrypoint tar whisper-builder:ci -C / -cf - opt/nvidia usr/local/bin/whisper-builder |
+            gzip -1 > "$RUNNER_TEMP/whisper-gpu/builder.tar.gz"
+          docker run --rm --entrypoint tar whisper-native:ci -C / -cf - opt/nvidia usr/local/bin/whisper-server |
+            gzip -1 > "$RUNNER_TEMP/whisper-gpu/runtime.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: matrix.arch == 'amd64' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
         with:
-          # tests/test_quant.py imports torch2trt's precision module straight
-          # from the checkout when it is not installed, so the submodule has to
-          # be present even though nothing is built here.
-          submodules: recursive
-
-      # The pinned requirements pull CUDA-enabled torch plus the NVIDIA CUDA,
-      # cuDNN and TensorRT wheels: roughly 8 GB installed, against a hosted
-      # runner that starts with about half that free. Removing toolchains this
-      # job will never use buys back ~25 GB. Done inline rather than through a
-      # third-party action so no new code is trusted with the runner.
-      - name: Free disk space
-        shell: bash
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-                      /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
-                      /usr/local/share/powershell /usr/share/swift || true
-          df -h /
-
-      - name: Setup Python
-        uses: actions/setup-python@28f2168f4d98ee0445e3c6321f6e6616c83dd5ec
-        with:
-          python-version: '3.14'
-
-      - name: Cache pip downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: ~/.cache/pip
-          key: pip-${{ runner.os }}-3.14-${{ hashFiles('requirements.txt', 'requirements_dev.txt') }}
-          restore-keys: |
-            pip-${{ runner.os }}-3.14-
-
-      # The same script the Dockerfile runs, so an install that breaks in the
-      # image breaks here first. It needs no CUDA toolkit: torch2trt's nvcc
-      # extension is opt-in behind --plugins, which script/setup does not pass.
-      - name: Setup Virtual Environment
-        shell: bash
-        run: |
-          chmod +x script/setup
-          ./script/setup --dev
-
-      - name: Compare native transcript decoding with Python
-        run: |
-          cargo build --locked --manifest-path native/whisper-text/Cargo.toml --example decode
-          PYTHONPATH=. .venv/bin/python native/whisper-text/check.py native/whisper-text/target/debug/examples/decode
-
-      # No GPU here, so the CUDA-marked tests skip. -ra prints the skip reasons,
-      # which is how a test that silently stopped running gets noticed.
-      - name: Run tests
-        shell: bash
-        run: .venv/bin/python -m pytest tests -v -ra
-
-  wait_for_checks:
-    if: github.event.action != 'closed'
-    name: "Wait for required checks"
-    runs-on: ubuntu-latest
-    steps:
-      # wait-on-check-action-ts self-fails if the check's conclusion is not in
-      # allowed-conclusions, so no separate "fail if" gate step is needed.
-      # ruff.yml runs on pull requests only, so on a push to main there is no
-      # ruff check to wait for and the wait fails with "never run against this ref".
-      - name: Wait for Ruff check
-        if: github.event_name == 'pull_request'
-        uses: matiasalbarello/wait-on-check-action-ts@8087812521cdb59ebc7751984b31b17209b30eeb # v1.2.0
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          check-name: ruff
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-          wait-interval: 10
+          name: whisper-gpu
+          path: ${{ runner.temp }}/whisper-gpu/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
 
   test_linux:
-    name: "Build and Test on Linux (self-hosted runner)"
+    name: Build and Test on Linux (self-hosted runner)
+    needs: native
+    # Never execute code from forks on the GPU runner.
+    if: github.event.action != 'closed' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: self-hosted
-    needs: [unit_tests, wait_for_checks]
-    # Never run a fork's code on the self-hosted runner. pip executes arbitrary
-    # build code during install, so a fork PR that repoints requirements.txt at
-    # a hostile sdist is code execution on the runner; the read-only token a
-    # fork PR gets does not help with that.
-    if: >-
-      github.event_name == 'push' ||
-      github.event.pull_request.head.repo.full_name == github.repository
+    timeout-minutes: 35
     steps:
-      # 1. Checkout the repository code
-      - name: Checkout Code
-        uses: actions/checkout@0c366fd6a839edf440554fa01a7085ccba70ac98
+      - uses: actions/checkout@0c366fd6a839edf440554fa01a7085ccba70ac98
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          submodules: recursive
-
-      # gcc/g++, netcat-openbsd and virtualenv are baked into the custom runner
-      # image (local/gpu-runner), so no in-job apt/pip installs are needed.
-
-      # Setup Python. RUNNER_TOOL_CACHE points at the persistent NFS cache on
-      # the runner, so 3.14 is downloaded once and restored instantly after.
-      - name: Setup Python
-        uses: actions/setup-python@28f2168f4d98ee0445e3c6321f6e6616c83dd5ec
-        with:
-          python-version: '3.14'
-
-      # 2. Create the virtual environment.
-      #
-      # No CUDA toolkit step: torch2trt's only nvcc-built extension ('plugins')
-      # is opt-in behind --plugins, which script/setup does not pass, so the
-      # install is pure Python. This job used to download a ~4 GB CUDA installer
-      # for a compile that no longer happens. The GPU driver comes from the
-      # runner's nvidia runtime, and torch and tensorrt ship their own CUDA
-      # libraries as wheels.
-      - name: Setup Virtual Environment
-        shell: bash
+          name: whisper-gpu
+          path: ${{ runner.temp }}/whisper-gpu
+      - name: Build engines and check real speech on the runner GPU
         run: |
-          chmod +x script/setup
-          ./script/setup --dev
-
-      # 3. Resolve the persistent engine/model cache used by the steps below.
-      #
-      # The runner pool has mixed GPUs (e.g. sm_89 RTX 4070 Ti and sm_86 RTX
-      # 3050) and TRT engine plans are architecture specific. The engine
-      # checkpoint filename carries the compute capability of the device torch
-      # selects, so runners of different archs can share these dirs without one
-      # deserializing the other's plan (TRT "incompatible device" error 6).
-      - name: Resolve cache directories
-        shell: bash
-        run: |
-          if [ -n "${RUNNER_CACHE:-}" ]; then
-            echo "DATA_DIR=$RUNNER_CACHE/whisper/data" >> "$GITHUB_ENV"
-            echo "DOWNLOAD_DIR=$RUNNER_CACHE/whisper/download" >> "$GITHUB_ENV"
-          else
-            echo "DATA_DIR=$PWD/data" >> "$GITHUB_ENV"
-            echo "DOWNLOAD_DIR=$PWD/download" >> "$GITHUB_ENV"
-          fi
-
-      # 4. The acceptance test. tests/test_wyoming_whisper_trt.py starts the
-      # real server over TCP and asserts the exact transcript of a known WAV,
-      # across float16/int8 and the retired "simple" alias. It is skipped everywhere
-      # without a GPU, which is to say it had never run anywhere. This is the
-      # step that proves transcription works, as opposed to proving a port
-      # opened.
-      - name: Run tests (including GPU-only)
-        shell: bash
-        env:
-          # Build engines into the persistent cache; a cold int8 build is
-          # minutes, and the repo checkout is discarded after every run.
-          WHISPER_TRT_TEST_DATA_DIR: ${{ env.DATA_DIR }}
-        run: |
-          mkdir -p "$WHISPER_TRT_TEST_DATA_DIR"
-          # Two invocations, not one. The end-to-end suite spawns servers that
-          # build TensorRT engines, and anything an earlier test left resident
-          # in this process is memory those builds cannot have -- test_quant
-          # constructs TRT builders, each of which holds a CUDA context for the
-          # rest of the session. Running it in its own process makes the
-          # engine builds see a GPU with only their own allocations on it.
-          .venv/bin/python -m pytest tests -v -ra --ignore=tests/test_wyoming_whisper_trt.py
-          .venv/bin/python -m pytest tests/test_wyoming_whisper_trt.py -v -ra
-
-      # 5. Start the server exactly as the container does, and assert what it
-      # actually loaded.
-      - name: Start server and assert acceleration
-        shell: bash
-        run: |
-          set -uo pipefail
-          source .venv/bin/activate
-
-          mkdir -p "$DATA_DIR" "$DOWNLOAD_DIR"
-          echo "Using DATA_DIR=$DATA_DIR DOWNLOAD_DIR=$DOWNLOAD_DIR"
-
-          # base.en (English-only, ~74M): far less VRAM and a much faster engine
-          # build than medium (~769M), which was OOMing against the runner
-          # memory limit. --language en matches the English-only model.
-          nohup python -m wyoming_whisper_trt.__main__ \
-            --model base.en \
-            --uri tcp://127.0.0.1:8080 \
-            --data-dir "$DATA_DIR" \
-            --download-dir "$DOWNLOAD_DIR" \
-            --compute-type float16 \
-            --language en \
-            > server.log 2>&1 &
-          SERVER_PID=$!
-          echo "Started Whisper TRT server with PID $SERVER_PID"
-
-          TIMEOUT=600
-          INTERVAL=10
-          ELAPSED=0
-          while ! nc -z localhost 8080; do
-            # Fail fast if the server process died (e.g. a native segfault)
-            # instead of waiting out the full timeout.
-            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-              STATUS=0
-              wait "$SERVER_PID" || STATUS=$?
-              echo "Server process exited prematurely (status $STATUS) before listening."
-              echo "----- server.log -----"
-              cat server.log || true
-              exit 1
-            fi
-            if [ "$ELAPSED" -ge "$TIMEOUT" ]; then
-              echo "Server failed to start within $TIMEOUT seconds."
-              kill "$SERVER_PID" 2>/dev/null || true
-              cat server.log || true
-              exit 1
-            fi
-            echo "Waiting for server to start... ($ELAPSED/$TIMEOUT seconds elapsed)"
-            sleep "$INTERVAL"
-            ELAPSED=$((ELAPSED + INTERVAL))
+          set -euo pipefail
+          command -v curl
+          root="$RUNNER_TEMP/whisper-gpu"
+          for target in builder runtime; do
+            mkdir -p "$root/$target"
+            tar -xzf "$root/$target.tar.gz" -C "$root/$target"
           done
-          echo "Server is listening on port 8080."
-
-          kill "$SERVER_PID" 2>/dev/null || true
-          wait "$SERVER_PID" 2>/dev/null || true
-
-          # Listening proves the process started, not that it started the way it
-          # was asked to. The server logs one line naming what it actually
-          # loaded; each assertion below covers a setting that can diverge from
-          # the flags above without the process ever failing.
-          echo "----- runtime configuration -----"
-          if ! grep -F "whisper-trt runtime:" server.log; then
-            echo "::error::Server never logged its runtime configuration."
-            cat server.log
-            exit 1
-          fi
-
-          FAILED=0
-          assert_log() {
-            if grep -Eq "$1" server.log; then
-              echo "ok: $2"
-            else
-              echo "::error::$2"
-              FAILED=1
-            fi
-          }
-
-          # What was asked for on the command line.
-          assert_log 'whisper-trt runtime:.*[[:space:]]model=base\.en[[:space:]]' \
-            'model is base.en'
-          assert_log 'whisper-trt runtime:.*[[:space:]]compute_type=float16[[:space:]]' \
-            'compute type is float16, not a silently downgraded engine'
-          assert_log 'whisper-trt runtime:.*[[:space:]]language=en[[:space:]]' \
-            'language is en'
-
-          # That the acceleration is real. arch=smunknown and device='cpu' are
-          # what this line reports when torch found no CUDA device, which is the
-          # shape a silent fallback to CPU would take.
-          assert_log 'whisper-trt runtime:.*[[:space:]]arch=sm[0-9]+[[:space:]]' \
-            'a CUDA device was selected (arch is not smunknown)'
-          assert_log "whisper-trt runtime:.*device='[^']*[Nn][Vv][Ii][Dd][Ii][Aa][^']*'" \
-            'torch reports an NVIDIA device'
-          assert_log 'whisper-trt runtime:.*[[:space:]]tensorrt=[0-9]+\.' \
-            'TensorRT is loaded and reports a version'
-          assert_log 'whisper-trt runtime:.*[[:space:]]cuda=[0-9]+\.' \
-            'torch was built against CUDA'
-
-          if grep -q "Traceback (most recent call last)" server.log; then
-            echo "::error::Server logged a traceback during startup."
-            FAILED=1
-          fi
-
-          if [ "$FAILED" -ne 0 ]; then
-            echo "----- server.log -----"
-            cat server.log
-            exit 1
-          fi
-
-      # 6. Upload server logs (always, regardless of outcome)
-      - name: Upload server logs
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
-        with:
-          name: server-logs
-          path: server.log
-        if: always()
+          chmod +x "$root/whisper-smoke"
+          bash script/check-native-gpu.sh "$root"

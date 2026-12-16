@@ -1,79 +1,104 @@
-# Native Whisper engine preparation
+# Preparing Whisper engines
 
-For a self-contained builder image, use the
-[native deployment instructions](../../DEPLOYMENT.md#rust-preview). The
-`bundled` target packages one model and precision. The default `builder`
-target below accepts an external bundle or an existing checkpoint.
+The Rust builder uses CUDA device zero inside the container. Expose one
+GPU and use that device for both preparation and inference. For a fresh
+FP16 build, choose `tiny`, `tiny.en`, `base`, `base.en`, `small` or
+`small.en`. On a cache miss it downloads the selected OpenAI weights
+over HTTPS and checks the pinned digest. It reads named raw tensors from
+the archive without executing pickle data and combines them with built-in
+ONNX graph templates. The builder verifies the assembled files before
+compiling TensorRT plans. Temporary model data is removed after preparation.
+The server needs only the prepared checkpoint and matching mel kernel.
 
-Run from the repository root. The **offline export** uses Python, PyTorch,
-OpenAI Whisper and ModelOpt from the build environment. It runs on CPU by
-default. Export once per model and precision. Use a new destination directory.
+## Build and run
+
+From the repository root, build the two images and prepare a named volume.
 
 ```sh
-OMP_NUM_THREADS=4 .venv/bin/python -m whisper_trt.export_onnx \
-    --model base.en --compute-type float16 ./base.en-onnx
+docker build -f native/whisper-builder/Dockerfile --target builder -t whisper-prepare .
+docker build -f native/whisper-server/Dockerfile --target runtime -t whisper-serve .
+docker volume create whisper-native-cache
+docker run --rm --gpus device=0 -v whisper-native-cache:/data whisper-prepare \
+    --model base.en --compute-type float16 --data-dir /data
+docker run --rm --gpus device=0 --read-only -v whisper-native-cache:/data:ro \
+    -p 127.0.0.1:10300:10300 whisper-serve \
+    --model base.en --compute-type float16 --data-dir /data
 ```
 
-Copy the whole directory to the target, including external weights. Keep
-its manifest and files together. Distribute only trusted artifacts over
-an authenticated channel. SHA-256 checks detect accidental corruption.
-They do not authenticate the publisher. TensorRT parses executable model
-artifacts and must only read trusted input.
+Stop the server before modifying its cache. Repeating the preparation
+command reuses a valid checkpoint. Confirm the selected GPU, model and
+precision in the server log. See [deployment](../../DEPLOYMENT.md) for
+Compose, Kubernetes and rollback.
 
-## Target GPU
+## Offline weights
 
-The builder and server run without a Python interpreter. Expose the same GPU
-to both. Mount the bundle read-only. Use a dedicated cache volume while
-evaluating 2.0.0 since both builders use the same version 1 filenames.
+Stage the original OpenAI `.pt` file on the host. Mount it read-only and
+supply `--weights` to prepare the same model without internet access. The
+first command reconstructs and verifies the graphs without a GPU. The
+second prepares the engine cache on the GPU.
 
 ```sh
-docker build -f native/whisper-builder/Dockerfile -t whisper-prepare .
-docker build -f native/whisper-server/Dockerfile -t whisper-serve .
-docker volume create whisper-native-cache
-docker run --rm --gpus all -v "$PWD/base.en-onnx:/bundle:ro" \
-    -v whisper-native-cache:/data whisper-prepare --bundle /bundle \
-    --data-dir /data --model base.en --compute-type float16
-docker run --rm --gpus all -v whisper-native-cache:/data:ro \
-    -p 127.0.0.1:10300:10300 whisper-serve --model base.en --data-dir /data
+docker run --rm --network none -v "$PWD/base.en.pt:/weights/base.en.pt:ro" \
+    whisper-prepare --weights /weights/base.en.pt --check-bundle \
+    --model base.en --compute-type float16
+docker run --rm --network none --gpus device=0 \
+    -v "$PWD/base.en.pt:/weights/base.en.pt:ro" -v whisper-native-cache:/data \
+    whisper-prepare --weights /weights/base.en.pt \
+    --model base.en --compute-type float16 --data-dir /data
 ```
 
 ## Upgrade an existing 1.5.0 checkpoint
 
-To preserve the exact TensorRT plans, stop writers and use a writable copy
-of the trusted 1.5.0 cache. Use the same GPU and TensorRT release. You can
-skip ONNX export and bundle transfer entirely. Select the actual checkpoint
-in the volume, supplying its model and precision explicitly.
+For a trusted, compatible 1.5.0 archive, copy the checkpoint to a dedicated
+volume while writers are stopped. Keep the original filename and use the
+same GPU and TensorRT release. In this example, replace `/path/to/cache`
+with the host directory containing the original checkpoint. The command
+requires exactly one matching `base.en` checkpoint.
 
 ```sh
-docker run --rm --gpus all -v whisper-native-cache:/data \
+docker volume create whisper-native-cache
+docker run --rm --network none --gpus device=0 \
+    -v /path/to/cache:/old:ro -v whisper-native-cache:/data \
     --entrypoint sh whisper-prepare -ec '
-    set -- /data/base_en_trt_float16_kvgraph4_ws*.wtrt
+    set -- /old/base_en_trt_float16_kvgraph4_ws*.wtrt
     test "$#" = 1 && test -f "$1"
-    exec whisper-builder --checkpoint "$1" --model base.en --compute-type float16'
+    dest=/data/$(basename "$1")
+    test ! -e "$dest"
+    cp "$1" "$dest"
+    exec whisper-builder --checkpoint "$dest" --model base.en --compute-type float16'
 ```
 
-The builder checks the GPU, runtime, model, precision, flags, engine set,
-positional metadata and archive CRCs before creating or repairing the mel
-kernel next to the checkpoint. It never rewrites the plans in this mode.
-Start the Rust server with the same read-only mount as above. If the GPU
-or TensorRT version changes, prepare fresh engines from the ONNX bundle.
+The builder verifies the GPU, TensorRT release, model, precision, engine
+set, flags, positional metadata and archive CRCs. It prepares the mel
+kernel beside the checkpoint without rewriting the plans. Start the server
+using the read-only mount shown above. Keep the original 1.5.0 volume and
+images for rollback.
+
+## Existing ONNX bundles
+
+A compatible, trusted bundle can supply a graph set outside the automatic
+FP16 build list. Keep the manifest, graphs, external weights and positional
+data together. Verify the staged files without a GPU, then compile them
+on the target GPU.
+
+```sh
+docker run --rm --network none --read-only -v "$PWD/base.en-onnx:/bundle:ro" \
+    whisper-prepare --bundle /bundle --check-bundle --model base.en --compute-type float16
+docker run --rm --network none --gpus device=0 -v "$PWD/base.en-onnx:/bundle:ro" \
+    -v whisper-native-cache:/data whisper-prepare --bundle /bundle \
+    --data-dir /data --model base.en --compute-type float16
+```
+
+Use a fresh cache for a different graph set. Checksums detect accidental
+damage. Authenticate the source separately before allowing TensorRT to
+parse model files or execute engine plans.
 
 ## Rebuild with existing timing data
 
-For a new build, mount the original cache read-only at `/old` and add
-`--timing-cache /old/timing_sm89_trt11.5.0.63.cache` to preparation, using
-the actual filename for the same GPU and TensorRT version. The builder
-looks for the legacy file in the output directory by default. It writes
-only its own per-checkpoint `.timing` file, which takes precedence on
-subsequent builds. Adding a seed does not invalidate an existing checkpoint.
-
-Repeat the preparation command to check the bundle hashes, GPU, TensorRT
-version, workspace, checkpoint metadata and CRCs. A valid checkpoint skips
-engine compilation. The builder also compiles the CUDA mel kernel and
-repairs missing or changed bytes. The server needs neither the ONNX bundle
-nor the timing cache. Keep the original volume and the 1.5.0 image pair
-available for rollback.
-
-The exporter accepts FP16 and FP32. INT8 calibration, automated bundle
-delivery and Jetson support are outside this path. See the
-[server constraints](../whisper-server/README.md) before testing.
+To seed a new build, mount the original cache read-only at `/old` and add
+`--timing-cache /old/timing_sm89_trt11.5.0.63.cache` using the actual
+filename for your GPU and TensorRT release. The builder also checks for
+the legacy timing file in the output directory. Its own per-checkpoint
+`.timing` file takes precedence on subsequent builds. A seed never
+invalidates an existing checkpoint. Keep independent cold-build comparisons
+separate from runs that reuse the same timings.

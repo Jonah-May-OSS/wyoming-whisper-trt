@@ -3,7 +3,7 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: whisper-engines
+  name: whisper-native-engines
 spec:
   accessModes: [ReadWriteOnce]
   resources:
@@ -13,23 +13,23 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: wyoming-whisper-trt
+  name: whisper-native
 spec:
   replicas: 1
   strategy:
     type: Recreate
   selector:
     matchLabels:
-      app: wyoming-whisper-trt
+      app: whisper-native
   template:
     metadata:
       labels:
-        app: wyoming-whisper-trt
+        app: whisper-native
     spec:
       runtimeClassName: nvidia
       initContainers:
         - name: engine-builder
-          image: captnspdr/wyoming-whisper-trt-builder:latest
+          image: captnspdr/wyoming-whisper-trt-builder:2.0.0
           args: ["--model", "$(MODEL)", "--compute-type", "$(COMPUTE_TYPE)", "--data-dir", "$(DATA_DIR)"]
           env: &settings
             - name: MODEL
@@ -41,15 +41,20 @@ spec:
           resources: &gpu
             limits:
               nvidia.com/gpu: 1
-          volumeMounts: &mounts
+          volumeMounts:
             - name: engines
               mountPath: /data
       containers:
         - name: server
-          image: captnspdr/wyoming-whisper-trt:latest
+          image: captnspdr/wyoming-whisper-trt:2.0.0
           env: *settings
           resources: *gpu
-          volumeMounts: *mounts
+          securityContext:
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: engines
+              mountPath: /data
+              readOnly: true
           ports:
             - name: wyoming
               containerPort: 10300
@@ -59,15 +64,15 @@ spec:
       volumes:
         - name: engines
           persistentVolumeClaim:
-            claimName: whisper-engines
+            claimName: whisper-native-engines
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: wyoming-whisper-trt
+  name: whisper-native
 spec:
   selector:
-    app: wyoming-whisper-trt
+    app: whisper-native
   ports:
     - port: 10300
       targetPort: wyoming

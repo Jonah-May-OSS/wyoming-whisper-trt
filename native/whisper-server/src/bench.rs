@@ -1,4 +1,4 @@
-//! Rust measurement child for script/parity. Normalize fixtures to 16 kHz
+//! Measure repeated transcription requests. Normalize fixtures to 16 kHz
 //! mono PCM before the comparison so both processes receive identical samples.
 use anyhow::{ensure, Context, Result};
 use hound::{SampleFormat, WavReader};

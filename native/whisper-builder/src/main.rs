@@ -14,12 +14,11 @@ use whisper_builder::{Bundle, Engine, Target};
 #[command(about = "Prepare Whisper engines or verify an existing checkpoint on CUDA device zero")]
 struct Args {
     /// Read-only directory containing the exported manifest.json and graphs.
-    #[arg(
-        long,
-        required_unless_present = "checkpoint",
-        conflicts_with = "checkpoint"
-    )]
+    #[arg(long, conflicts_with = "checkpoint")]
     bundle: Option<PathBuf>,
+    /// Use a local, checksum-pinned OpenAI .pt archive instead of downloading it.
+    #[arg(long, conflicts_with_all = ["checkpoint", "bundle"])]
+    weights: Option<PathBuf>,
     /// Verify existing plans and prepare the mel kernel beside them, without rebuilding.
     #[arg(long, requires_all = ["model", "compute_type"], conflicts_with_all = ["data_dir","timing_cache","max_workspace_mb"])]
     checkpoint: Option<PathBuf>,
@@ -27,15 +26,15 @@ struct Args {
     #[arg(long, required_unless_present_any = ["checkpoint", "check_bundle"])]
     data_dir: Option<PathBuf>,
     /// Verify every staged file and model setting without accessing CUDA or writing a cache.
-    #[arg(long, requires = "bundle", conflicts_with_all = ["checkpoint", "data_dir", "timing_cache", "max_workspace_mb"])]
+    #[arg(long, conflicts_with_all = ["checkpoint", "data_dir", "timing_cache", "max_workspace_mb"])]
     check_bundle: bool,
     /// Read an initial timing cache from this path if no native timings exist.
     #[arg(long)]
     timing_cache: Option<PathBuf>,
-    /// Require the staged model to match the deployment.
+    /// Whisper model (default base for built-in graphs).
     #[arg(long)]
     model: Option<String>,
-    /// Require the graph precision chosen by the exporter.
+    /// Graph precision (default float16 for built-in graphs).
     #[arg(long)]
     compute_type: Option<String>,
     /// Override the per-engine workspace budget from the bundle.
@@ -201,8 +200,36 @@ fn main() -> Result<()> {
         println!("{}", path.display());
         return Ok(());
     }
-    let bundle = args.bundle.context("missing --bundle")?;
-    let spec = Bundle::load(&bundle).context("checking the ONNX bundle")?;
+    // Skip both the download and the graph staging on a verified cache hit.
+    let scratch;
+    let (bundle, spec) = if let Some(path) = args.bundle {
+        let spec = Bundle::load(&path).context("checking the ONNX bundle")?;
+        (path, spec)
+    } else {
+        let model = args.model.as_deref().unwrap_or("base");
+        ensure!(
+            args.compute_type.as_deref().unwrap_or("float16") == "float16",
+            "built-in graphs require float16, use --bundle for float32"
+        );
+        let recipe = whisper_builder::graphs::Recipe::open(model)?;
+        if let Some(dir) = &args.data_dir {
+            let target = device()?;
+            let mb = args
+                .max_workspace_mb
+                .map(u64::from)
+                .unwrap_or_else(|| recipe.bundle.workspace_mb());
+            let dest = dir.join(recipe.bundle.filename(&target, mb));
+            if recipe.bundle.reusable(&dest, &target, mb) {
+                whisper_mel::prepare(dir, target.sm)?;
+                eprintln!("Reusing {}", dest.display());
+                println!("{}", dest.display());
+                return Ok(());
+            }
+        }
+        scratch = tempfile::tempdir()?;
+        let spec = recipe.stage(scratch.path(), args.weights.as_deref())?;
+        (scratch.path().to_owned(), spec)
+    };
     for (field, requested) in [("model", args.model), ("compute_type", args.compute_type)] {
         if let Some(expected) = requested {
             ensure!(

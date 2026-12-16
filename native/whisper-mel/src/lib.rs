@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-const SOURCE: &str = include_str!("../../../whisper_trt/assets/mel.cu");
+const SOURCE: &str = include_str!("../../assets/mel.cu");
 type Program = *mut c_void;
 type Destroy = unsafe extern "C" fn(*mut Program) -> c_int;
 type Size = unsafe extern "C" fn(Program, *mut usize) -> c_int;
