@@ -21,6 +21,14 @@
       "matchDatasources": ["docker"],
       "matchPackageNames": ["ubuntu"],
       "automerge": false
+    },
+    {
+      "description": "Keep the 1.5.0 library sources. The Rust images omit the wheel paths used by COPY.",
+      "matchDatasources": ["docker"],
+      "matchFileNames": ["native/whisper-builder/Dockerfile", "native/whisper-server/Dockerfile"],
+      "matchPackageNames": ["captnspdr/wyoming-whisper-trt", "captnspdr/wyoming-whisper-trt-builder"],
+      "matchUpdateTypes": ["major", "minor", "patch"],
+      "enabled": false
     }
   ]
 }
