@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Use the same vendor binaries as the 1.5.0 reference without its Python stack.
-FROM captnspdr/wyoming-whisper-trt-builder:1.5.0@sha256:54f346602792b5180223862e0201475795fbb536932d7f8b2770e28d90d7385a AS vendor
+FROM captnspdr/wyoming-whisper-trt-builder:2.0.0@sha256:23f3555cfa290853c116633fc8e16650eab866385d2d750325a6ee6cbc776e7f AS vendor
 
 FROM rust:1.100-slim-bookworm AS dev
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl g++ unzip
