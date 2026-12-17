@@ -635,6 +635,14 @@ INT8 export, simple decoding and graph-free inference.
   detached-data keys and trailing objects. All ten shared wire tests passed,
   including the existing inline and detached data merge behavior.
 
+## Post-release fixes
+
+- [x] **Ignore language hints for English-only models.** On an RTX 4070 Ti,
+  small.en FP16 matched all 271 paired [SLURP](https://huggingface.co/datasets/qmeeus/slurp)
+  transcripts with and without the English hint. The patched engine had 389
+  word errors in 1,730 reference words and no blanks. The calendar repetition
+  case returned the correct four words in 19 ms. Multilingual prefixes are unchanged.
+
 ## Deferred
 
 - Phase 6 — Jetson/iGPU builder and runtime split, including on-device validation.

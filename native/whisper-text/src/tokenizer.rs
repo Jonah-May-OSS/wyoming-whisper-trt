@@ -22,6 +22,10 @@ impl Tokenizer {
         })
     }
 
+    pub fn is_english_only(&self) -> bool {
+        self.eot() == ENGLISH.eot()
+    }
+
     pub fn languages(&self) -> &'static [&'static str] {
         &languages::CODES[..self.num_languages]
     }
@@ -95,7 +99,7 @@ impl Tokenizer {
         Ok(())
     }
 
-    /// Match WhisperTRT._prepare_prompt_tokens. max_len includes the extra
+    /// Build the decoder prefix. max_len includes the extra
     /// position reserved by the decoder (n_text_ctx + 1).
     pub fn prompt(
         &self,
@@ -106,7 +110,9 @@ impl Tokenizer {
         let mut ids = Vec::with_capacity(4);
         ids.push(self.eot() + 1);
         let lower = language.to_lowercase();
-        if lower != "auto" {
+        // English-only checkpoints use the same prefix for all client hints.
+        // Adding a language token here changes the transcription.
+        if !self.is_english_only() && lower != "auto" {
             let code = languages::code(&lower);
             // For language tags outside the checkpoint's vocabulary, tiktoken
             // encodes the literal spelling using ordinary BPE.
@@ -145,11 +151,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn language_hints_only_affect_multilingual_checkpoints() {
+        let en = Tokenizer::new(51864).unwrap();
+        for hint in ["en", "EN", "English", "en-US", "fr", ""] {
+            assert_eq!(
+                en.prompt(hint, Some("Hello world"), 5).unwrap(),
+                en.prompt("auto", Some("Hello world"), 5).unwrap(),
+                "{hint}"
+            );
+        }
+        for (size, transcribe) in [(51865, 50359), (51866, 50360)] {
+            let model = Tokenizer::new(size).unwrap();
+            assert_eq!(
+                model.prompt("en", None, 449).unwrap(),
+                [50258, 50259, transcribe, transcribe + 4]
+            );
+            assert_eq!(
+                model.prompt("auto", None, 449).unwrap(),
+                [50258, transcribe, transcribe + 4]
+            );
+        }
+    }
+
+    #[test]
     fn prefixes_and_context_limit() {
         let en = Tokenizer::new(51864).unwrap();
         assert_eq!(
             en.prompt("English", None, 449).unwrap(),
-            [50257, 50258, 50358, 50362]
+            [50257, 50358, 50362]
         );
         assert_eq!(
             en.prompt("AUTO", Some("Hello world"), 5).unwrap(),
@@ -157,7 +186,7 @@ mod tests {
         );
         assert_eq!(
             en.prompt("en", Some("abc"), 4).unwrap(),
-            [50257, 50258, 50358, 50362]
+            [50257, 50358, 50362]
         );
         let v3 = Tokenizer::new(51866).unwrap();
         assert_eq!(
