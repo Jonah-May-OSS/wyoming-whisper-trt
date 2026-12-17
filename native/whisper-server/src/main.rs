@@ -140,7 +140,7 @@ fn main() -> Result<()> {
                     return;
                 }
             };
-            let languages = if model.tokenizer.eot() == 50256 {
+            let languages = if model.tokenizer.is_english_only() {
                 vec!["en".to_owned()]
             } else {
                 model

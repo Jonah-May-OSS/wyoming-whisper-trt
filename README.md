@@ -43,7 +43,7 @@ services after editing it.
 | `MODEL` | `base` | Multilingual `tiny`, `base`, `small` or English-only `tiny.en`, `base.en`, `small.en`. |
 | `COMPUTE_TYPE` | `float16` | Precision used by both containers. Use FP16 for fresh builds. |
 | `GPU_ID` | `0` | GPU index or UUID exposed to both containers. |
-| `LANGUAGE` | `auto` | Omit the language hint or set a language code such as `en`. A client can supply a language per request. |
+| `LANGUAGE` | `auto` | Multilingual models accept a default language or a per-request override. English-only models ignore both hints and always use the automatic decoder prefix. |
 | `INITIAL_PROMPT` | empty | Supply context such as unusual room names or spellings. |
 | `SILENCE_THRESHOLD` | `0.005` | Skip audio with normalized RMS below this level. Set to `0` to disable. |
 | `NO_SPEECH_THRESHOLD` | `0.6` | Return empty text when the model's no-speech probability reaches this value. Values above `1` disable this check. |
