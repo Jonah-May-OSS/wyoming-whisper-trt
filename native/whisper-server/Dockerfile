@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM captnspdr/wyoming-whisper-trt:1.5.0@sha256:107f019fdbe103f66a9811aefa00cc8d682d0ccfc4cfb38f946e835e5bb64bbd AS lean
+FROM captnspdr/wyoming-whisper-trt:2.0.0@sha256:a58e5c4adaff7a9f5b47b44ae577d10b3f90cf385bfa202e90f0ac59342e399f AS lean
 FROM debian:bookworm-slim AS dev
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl g++ make unzip
 ARG TRT_REV=7fe18f085276e1e1dd1f872c5b6568143b31b57d
