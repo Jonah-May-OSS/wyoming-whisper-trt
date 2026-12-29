@@ -2,7 +2,7 @@
 # Use the same vendor binaries as the 1.5.0 reference without its Python stack.
 FROM captnspdr/wyoming-whisper-trt-builder:1.5.0@sha256:54f346602792b5180223862e0201475795fbb536932d7f8b2770e28d90d7385a AS vendor
 
-FROM rust:1.100-slim-bookworm AS dev
+FROM rust:1.101-slim-bookworm AS dev
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl g++ unzip
 ARG TRT_REV=7fe18f085276e1e1dd1f872c5b6568143b31b57d
 RUN set -eu; mkdir /headers; cd /headers; \

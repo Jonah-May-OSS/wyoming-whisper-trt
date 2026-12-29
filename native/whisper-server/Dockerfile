@@ -19,7 +19,7 @@ RUN set -eu; case "$TARGETARCH" in \
     echo "$rsum  rt.zip" | sha256sum -c -; echo "$csum  crt.zip" | sha256sum -c -; \
     unzip -q rt.zip; unzip -qo crt.zip; cp -r nvidia/cu13/include/* /headers/; \
     mkdir -p /opt/nvidia; cp nvidia/cu13/lib/libcudart.so.13 /opt/nvidia/; ln -s libcudart.so.13 /opt/nvidia/libcudart.so
-FROM rust:1.100-slim-bookworm AS rust
+FROM rust:1.101-slim-bookworm AS rust
 FROM dev AS build
 COPY --from=rust /usr/local/cargo /usr/local/cargo
 COPY --from=rust /usr/local/rustup /usr/local/rustup
