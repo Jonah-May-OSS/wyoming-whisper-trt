@@ -108,6 +108,11 @@ impl Tokenizer {
         max_len: usize,
     ) -> Result<Vec<u32>, String> {
         let mut ids = self.timed_prompt(language)?;
+        if self.is_english_only() {
+            // These checkpoints don't need the task token here, but released
+            // transcripts depend on it.
+            ids.push(self.translate() + 1);
+        }
         ids.push(self.no_speech() + 1);
         if let Some(text) = initial_prompt {
             let prompt = self.encode(text)?;
@@ -121,10 +126,14 @@ impl Tokenizer {
     pub fn timed_prompt(&self, language: &str) -> Result<Vec<u32>, String> {
         let mut ids = Vec::with_capacity(4);
         ids.push(self.eot() + 1);
-        let lower = language.to_lowercase();
         // English-only checkpoints use the same prefix for all client hints.
-        // Adding a language token here changes the transcription.
-        if !self.is_english_only() && lower != "auto" {
+        // They were trained without language and task tokens. Adding either
+        // one here makes them end the transcript at once.
+        if self.is_english_only() {
+            return Ok(ids);
+        }
+        let lower = language.to_lowercase();
+        if lower != "auto" {
             let code = languages::code(&lower);
             // For language tags outside the checkpoint's vocabulary, tiktoken
             // encodes the literal spelling using ordinary BPE.

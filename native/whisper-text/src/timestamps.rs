@@ -224,13 +224,21 @@ mod tests {
 
     #[test]
     fn timed_prefix_omits_only_the_notimestamps_marker() {
-        for size in [51864, 51865, 51866] {
+        for size in [51865, 51866] {
             let model = Tokenizer::new(size).unwrap();
             for language in ["auto", "fr"] {
                 let mut plain = model.prompt(language, None, 449).unwrap();
                 assert_eq!(plain.pop(), Some(model.no_speech() + 1));
                 assert_eq!(model.timed_prompt(language).unwrap(), plain);
             }
+        }
+    }
+
+    #[test]
+    fn english_only_timed_prefix_is_just_the_start_token() {
+        let model = Tokenizer::new(51864).unwrap();
+        for language in ["auto", "en", "fr"] {
+            assert_eq!(model.timed_prompt(language).unwrap(), [model.eot() + 1]);
         }
     }
 }
