@@ -1,7 +1,7 @@
 //! Convert raw Wyoming PCM incrementally. Keep only mono samples, without
 //! building and reparsing an in-memory WAV on every request.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use wyoming_wire::Event;
 
 const RATE: usize = 16_000;

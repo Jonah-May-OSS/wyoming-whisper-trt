@@ -1,5 +1,5 @@
 //! Whisper's timestamp decoding rules and the segments they delimit.
-use crate::{Tokenizer, languages};
+use crate::{languages, Tokenizer};
 
 /// Seconds represented by one timestamp token.
 const STEP: f64 = 0.02;

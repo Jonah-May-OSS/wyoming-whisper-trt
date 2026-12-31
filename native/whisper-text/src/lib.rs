@@ -3,7 +3,7 @@ mod bpe;
 mod languages;
 mod timestamps;
 mod tokenizer;
-pub use timestamps::{Segment, language_code};
+pub use timestamps::{language_code, Segment};
 pub use tokenizer::Tokenizer;
 
 #[derive(Clone, Copy, Debug)]

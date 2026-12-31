@@ -3,7 +3,7 @@ mod checkpoint;
 mod mel;
 mod runtime;
 mod server;
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use checkpoint::{ComputeType, Loaded, Selection};
 use clap::Parser;
 use std::{path::PathBuf, sync::mpsc, time::Instant};

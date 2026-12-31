@@ -3,9 +3,9 @@
 
 mod audio;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use audio::Audio;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
     net::TcpListener,

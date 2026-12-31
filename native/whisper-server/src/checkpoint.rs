@@ -1,5 +1,5 @@
 use crate::runtime::{DeviceIdentity, Model};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{bail, ensure, Context, Result};
 use clap::ValueEnum;
 use std::{
     cmp::Reverse,
@@ -263,7 +263,7 @@ fn validate_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
 
     fn device() -> DeviceIdentity {
         DeviceIdentity {

@@ -1,9 +1,9 @@
 //! Launch the two kernels prepared by the Whisper builder. No NVRTC is
 //! required at serving time. Keep the CUDA stream/context alive until drop.
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use libloading::Library;
 use std::{
-    ffi::{CStr, CString, c_char, c_void},
+    ffi::{c_char, c_void, CStr, CString},
     io::{Cursor, Read},
     mem::size_of_val,
     path::Path,

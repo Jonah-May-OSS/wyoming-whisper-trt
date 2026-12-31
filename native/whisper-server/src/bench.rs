@@ -1,8 +1,8 @@
 //! Measure repeated transcription requests. Normalize fixtures to 16 kHz
 //! mono PCM before the comparison so both processes receive identical samples.
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use hound::{SampleFormat, WavReader};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::{
     fs,
     io::Read,

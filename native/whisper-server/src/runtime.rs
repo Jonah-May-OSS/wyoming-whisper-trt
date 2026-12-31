@@ -1,13 +1,13 @@
 //! Ownership and sequencing of a single GPU worker. All plans share one stream
 //! and scratch space. The two pinned slots permit one speculative step.
 use crate::mel::GpuMel;
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use memmap2::Mmap;
 use std::{
-    ffi::{CStr, c_char, c_void},
+    ffi::{c_char, c_void, CStr},
     fs::File,
     path::Path,
-    ptr::{NonNull, null_mut},
+    ptr::{null_mut, NonNull},
 };
 use whisper_text::{Segment, Tokenizer};
 use wtrt::{Checkpoint, Manifest};
