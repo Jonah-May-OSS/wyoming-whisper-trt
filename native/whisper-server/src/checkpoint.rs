@@ -1,5 +1,5 @@
 use crate::runtime::{DeviceIdentity, Model};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
 use std::{
     cmp::Reverse,
@@ -86,7 +86,9 @@ impl Selection {
                 .map_or_else(|| "<workspace>".to_owned(), |mb| mb.to_string());
             bail!(
                 "missing engine checkpoint {}. Run the Whisper engine builder for this configuration.",
-                directory.join(format!("{prefix}{workspace}{suffix}")).display()
+                directory
+                    .join(format!("{prefix}{workspace}{suffix}"))
+                    .display()
             );
         };
         let load =
@@ -261,7 +263,7 @@ fn validate_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     fn device() -> DeviceIdentity {
         DeviceIdentity {

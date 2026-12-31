@@ -3,7 +3,7 @@
 use crate::Vocabulary;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
-use unicode_general_category::{get_general_category, GeneralCategory::*};
+use unicode_general_category::{GeneralCategory::*, get_general_category};
 
 #[derive(PartialEq, Eq)]
 enum Class {

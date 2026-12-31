@@ -1,5 +1,5 @@
 //! Whisper's timestamp decoding rules and the segments they delimit.
-use crate::Tokenizer;
+use crate::{Tokenizer, languages};
 
 /// Seconds represented by one timestamp token.
 const STEP: f64 = 0.02;
@@ -13,6 +13,11 @@ pub struct Segment {
     pub start: f64,
     pub end: f64,
     pub text: String,
+}
+
+/// The code for a language hint. "auto" stays as it is.
+pub fn language_code(hint: &str) -> String {
+    languages::code(&hint.to_lowercase()).to_owned()
 }
 
 impl Tokenizer {
@@ -83,17 +88,20 @@ impl Tokenizer {
     }
 
     /// Split decoded tokens at their timestamps. An unfinished segment ends with the audio.
-    pub fn segments(&self, tokens: &[u32], duration: f64) -> Vec<Segment> {
+    /// Also returns the text of all segments, spaced as the model wrote it.
+    pub fn segments(&self, tokens: &[u32], duration: f64) -> (String, Vec<Segment>) {
         let zero = self.timestamps();
+        let mut spoken = vec![];
         let (mut result, mut words, mut start) = (vec![], vec![], 0.0);
         let mut close = |start: f64, end: f64, words: &mut Vec<u32>| {
             let text = self.decode(words);
-            words.clear();
             let end = end.min(duration);
             // Text that starts in the padding after the audio was not spoken.
             if !text.is_empty() && start < end {
+                spoken.extend_from_slice(words);
                 result.push(Segment { start, end, text });
             }
+            words.clear();
         };
         for &id in tokens {
             if id < zero {
@@ -107,7 +115,7 @@ impl Tokenizer {
             start = time;
         }
         close(start, duration, &mut words);
-        result
+        (self.decode(&spoken), result)
     }
 }
 
@@ -186,13 +194,22 @@ mod tests {
         let tokens = [ZERO + 7, 32, ZERO + 57, ZERO + 60, 33, ZERO + 150];
         assert_eq!(
             model().segments(&tokens, 2.5),
-            [segment(0.14, 1.14, "A"), segment(1.2, 2.5, "B")]
+            (
+                // The model wrote no space, as in Chinese, so none is added.
+                "AB".to_owned(),
+                vec![segment(0.14, 1.14, "A"), segment(1.2, 2.5, "B")]
+            )
         );
-        assert_eq!(model().segments(&[ZERO, 32], 4.0), [segment(0.0, 4.0, "A")]);
-        assert!(model()
-            .segments(&[ZERO + 200, 32, ZERO + 250], 4.0)
-            .is_empty());
-        assert!(model().segments(&[ZERO, ZERO + 9], 4.0).is_empty());
+        assert_eq!(
+            model().segments(&[ZERO, 32], 4.0),
+            ("A".to_owned(), vec![segment(0.0, 4.0, "A")])
+        );
+        let nothing = (String::new(), vec![]);
+        assert_eq!(
+            model().segments(&[ZERO + 200, 32, ZERO + 250], 4.0),
+            nothing
+        );
+        assert_eq!(model().segments(&[ZERO, ZERO + 9], 4.0), nothing);
     }
 
     #[test]

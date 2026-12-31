@@ -1,13 +1,13 @@
 //! Ownership and sequencing of a single GPU worker. All plans share one stream
 //! and scratch space. The two pinned slots permit one speculative step.
 use crate::mel::GpuMel;
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use memmap2::Mmap;
 use std::{
-    ffi::{c_char, c_void, CStr},
+    ffi::{CStr, c_char, c_void},
     fs::File,
     path::Path,
-    ptr::{null_mut, NonNull},
+    ptr::{NonNull, null_mut},
 };
 use whisper_text::{Segment, Tokenizer};
 use wtrt::{Checkpoint, Manifest};
@@ -458,13 +458,13 @@ impl Model {
         sync(self.stream)?;
         result
     }
-    /// Transcribe with segment times. Returns the spoken language and its segments.
+    /// Transcribe with segment times. Returns the spoken language, text and segments.
     pub fn transcribe_timed(
         &mut self,
         samples: &[f32],
         language: &str,
         threshold: f64,
-    ) -> Result<(String, Vec<Segment>)> {
+    ) -> Result<(String, String, Vec<Segment>)> {
         let result = self.decode_timed(samples, language, threshold);
         sync(self.stream)?;
         result
@@ -558,8 +558,8 @@ impl Model {
         samples: &[f32],
         language: &str,
         threshold: f64,
-    ) -> Result<(String, Vec<Segment>)> {
-        let mut language = language.to_owned();
+    ) -> Result<(String, String, Vec<Segment>)> {
+        let mut language = whisper_text::language_code(language);
         let mut ids = self
             .tokenizer
             .timed_prompt(&language)
@@ -570,7 +570,7 @@ impl Model {
         self.run(0..3)?;
         let mut logits = vec![0f32; self.dims.n_vocab];
         self.read_logits(&self.sot, &mut logits)?;
-        let detect = language.eq_ignore_ascii_case("auto");
+        let detect = language == "auto" || self.tokenizer.is_english_only();
         if detect {
             language = self
                 .tokenizer
@@ -579,7 +579,7 @@ impl Model {
                 .to_owned();
         }
         if threshold <= 1.0 && self.is_silent(&logits, threshold) {
-            return Ok((language, vec![]));
+            return Ok((language, String::new(), vec![]));
         }
         if detect && !self.tokenizer.is_english_only() {
             // The encoder output is unchanged. Only the prefix needs another pass.
@@ -595,10 +595,13 @@ impl Model {
         let mut token = self.tokenizer.next_timed(&logits, &[]);
         self.start_steps(token, n)?;
         let mut out = Vec::new();
-        // OpenAI's decoder also stops at half the context, which bounds repetition.
-        while token != self.tokenizer.eot() && out.len() < self.dims.n_text_ctx / 2 {
+        while token != self.tokenizer.eot() {
             let at = n + out.len();
             out.push(token);
+            // Like decode(), keep what fits in the model's context.
+            if at >= self.dims.n_text_ctx {
+                break;
+            }
             // The step graph leaves the engine's own choice in this buffer.
             self.token
                 .upload(&i64::from(token).to_le_bytes(), self.stream)?;
@@ -607,7 +610,8 @@ impl Model {
             token = self.tokenizer.next_timed(&logits, &out);
         }
         let duration = samples.len() as f64 / 16_000.0;
-        Ok((language, self.tokenizer.segments(&out, duration)))
+        let (text, segments) = self.tokenizer.segments(&out, duration);
+        Ok((language, text, segments))
     }
     fn decode(
         &mut self,

@@ -3,7 +3,7 @@ mod checkpoint;
 mod mel;
 mod runtime;
 mod server;
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use checkpoint::{ComputeType, Loaded, Selection};
 use clap::Parser;
 use std::{path::PathBuf, sync::mpsc, time::Instant};
@@ -160,7 +160,10 @@ fn main() -> Result<()> {
                 let result = if req.timestamps {
                     model
                         .transcribe_timed(&req.audio, &req.language, req.no_speech_threshold)
-                        .map(|(language, segments)| server::Timed { language, segments }.into())
+                        .map(|(language, text, segments)| server::Transcript {
+                            text,
+                            timed: Some(server::Timed { language, segments }),
+                        })
                 } else {
                     model
                         .transcribe(

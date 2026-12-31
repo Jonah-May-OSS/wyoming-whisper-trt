@@ -1,4 +1,4 @@
-use crate::{languages, Vocabulary, ENGLISH, MULTILINGUAL};
+use crate::{ENGLISH, MULTILINGUAL, Vocabulary, languages};
 
 /// The vocabulary size recorded in the checkpoint determines both the BPE
 /// ranks and the location of the special tokens following the language IDs.

@@ -150,11 +150,13 @@ fn timestamps_are_opt_in_and_extend_the_final_transcript() {
             end,
             text: text.into(),
         };
-        Ok(Timed {
-            language: "en".into(),
-            segments: vec![segment(0.0, 0.5, "Hi"), segment(0.62, 1.2, "there.")],
-        }
-        .into())
+        Ok(Transcript {
+            text: "Hi there.".into(),
+            timed: Some(Timed {
+                language: "en".into(),
+                segments: vec![segment(0.0, 0.5, "Hi"), segment(0.62, 1.2, "there.")],
+            }),
+        })
     });
     let ask = |data| {
         let loud = chunk(16000, 1, 1, &[255]);
@@ -188,6 +190,33 @@ fn timestamps_are_opt_in_and_extend_the_final_transcript() {
             json!({"text":"", "language":"auto", "segments":[]})
         )]
     );
+}
+
+#[test]
+fn silence_reports_the_language_the_model_would_use() {
+    for (languages, hint, expected) in [
+        (vec!["en", "fr"], "French", "fr"),
+        (vec!["en", "fr"], "AUTO", "auto"),
+        (vec!["en"], "fr", "en"),
+        (vec!["en"], "auto", "en"),
+    ] {
+        let server = Server::new(
+            Settings {
+                languages: languages.into_iter().map(Into::into).collect(),
+                ..settings()
+            },
+            |_| panic!("GPU called for silence"),
+        );
+        let request = json!({"language":hint, "timestamps":true});
+        let silence = chunk(16000, 1, 1, &[128]);
+        assert_eq!(
+            exchange(&server, &[event("transcribe", request), silence, stop()]),
+            [event(
+                "transcript",
+                json!({"text":"", "language":expected, "segments":[]})
+            )]
+        );
+    }
 }
 
 #[test]

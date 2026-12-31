@@ -3,9 +3,9 @@
 
 mod audio;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use audio::Audio;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
     net::TcpListener,
@@ -52,16 +52,6 @@ pub struct Timed {
 impl From<String> for Transcript {
     fn from(text: String) -> Self {
         Self { text, timed: None }
-    }
-}
-
-impl From<Timed> for Transcript {
-    fn from(timed: Timed) -> Self {
-        let text: Vec<_> = timed.segments.iter().map(|s| s.text.as_str()).collect();
-        Self {
-            text: text.join(" "),
-            timed: Some(timed),
-        }
     }
 }
 
@@ -138,6 +128,15 @@ impl<F: Fn(Request) -> Result<Transcript>> Server<F> {
         }
     }
 
+    /// The language of audio the model never heard.
+    fn reported_language(&self, hint: &str) -> String {
+        match self.config.languages.as_slice() {
+            // English-only checkpoints ignore the hint.
+            [only] => only.clone(),
+            _ => whisper_text::language_code(hint),
+        }
+    }
+
     fn connection(&self, mut reader: impl BufRead, mut writer: impl Write) -> Result<()> {
         let config = &self.config;
         let mut language = config.language.clone();
@@ -173,14 +172,12 @@ impl<F: Fn(Request) -> Result<Transcript>> Server<F> {
                     let result = if config.silence_rms_threshold > 0.0
                         && audio::rms(&samples) < config.silence_rms_threshold
                     {
-                        Ok(if timestamps {
-                            Timed {
-                                language: language.clone(),
+                        Ok(Transcript {
+                            text: String::new(),
+                            timed: timestamps.then(|| Timed {
+                                language: self.reported_language(&language),
                                 segments: vec![],
-                            }
-                            .into()
-                        } else {
-                            Transcript::default()
+                            }),
                         })
                     } else {
                         (self.transcribe)(Request {
@@ -280,7 +277,7 @@ where
                         | io::ErrorKind::ConnectionReset
                 ) =>
             {
-                continue
+                continue;
             }
             Err(e) => return Err(e.into()),
         };
