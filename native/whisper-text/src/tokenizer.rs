@@ -107,6 +107,18 @@ impl Tokenizer {
         initial_prompt: Option<&str>,
         max_len: usize,
     ) -> Result<Vec<u32>, String> {
+        let mut ids = self.timed_prompt(language)?;
+        ids.push(self.no_speech() + 1);
+        if let Some(text) = initial_prompt {
+            let prompt = self.encode(text)?;
+            let limit = max_len.saturating_sub(ids.len()) / 2;
+            ids.extend_from_slice(&prompt[prompt.len().saturating_sub(limit)..]);
+        }
+        Ok(ids)
+    }
+
+    /// Build the decoder prefix that lets the model predict timestamps.
+    pub fn timed_prompt(&self, language: &str) -> Result<Vec<u32>, String> {
         let mut ids = Vec::with_capacity(4);
         ids.push(self.eot() + 1);
         let lower = language.to_lowercase();
@@ -119,12 +131,6 @@ impl Tokenizer {
             self.encode_into(&format!("<|{code}|>"), true, &mut ids)?;
         }
         ids.push(self.translate() + 1);
-        ids.push(self.no_speech() + 1);
-        if let Some(text) = initial_prompt {
-            let prompt = self.encode(text)?;
-            let limit = max_len.saturating_sub(ids.len()) / 2;
-            ids.extend_from_slice(&prompt[prompt.len().saturating_sub(limit)..]);
-        }
         Ok(ids)
     }
 }

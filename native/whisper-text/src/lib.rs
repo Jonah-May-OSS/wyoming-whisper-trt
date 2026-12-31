@@ -1,7 +1,9 @@
 //! Whisper output decoding and initial-prompt encoding with static rank tables.
 mod bpe;
 mod languages;
+mod timestamps;
 mod tokenizer;
+pub use timestamps::Segment;
 pub use tokenizer::Tokenizer;
 
 #[derive(Clone, Copy, Debug)]

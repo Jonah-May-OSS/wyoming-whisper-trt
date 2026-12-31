@@ -26,7 +26,10 @@ fn stop() -> Event {
     event("audio-stop", json!({}))
 }
 
-fn exchange(server: &Server<impl Fn(Request) -> Result<String>>, events: &[Event]) -> Vec<Event> {
+fn exchange(
+    server: &Server<impl Fn(Request) -> Result<Transcript>>,
+    events: &[Event],
+) -> Vec<Event> {
     let mut input = vec![];
     for frame in events {
         frame.write(&mut input).unwrap();
@@ -52,7 +55,8 @@ fn streaming_discovery_language_reset_and_prompt_per_connection() {
             assert_eq!(request.audio, [0.5, -0.5]);
             assert_eq!(request.initial_prompt.as_deref(), Some("Names"));
             assert_eq!(request.no_speech_threshold, 0.6);
-            Ok(format!(" {}! \n", request.language))
+            assert!(!request.timestamps);
+            Ok(format!(" {}! \n", request.language).into())
         },
     );
     for language in ["fr", "auto"] {
@@ -127,11 +131,62 @@ fn quiet_utterance_bypasses_gpu_without_an_empty_stream_chunk() {
             silence_rms_threshold: 0.0,
             ..settings()
         },
-        |_| Ok("enabled".into()),
+        |_| Ok("enabled".to_owned().into()),
     );
     assert_eq!(
         exchange(&server, &[chunk(16000, 2, 1, &[0, 0]), stop()]),
         [event("transcript", json!({"text":"enabled"}))]
+    );
+}
+
+#[test]
+fn timestamps_are_opt_in_and_extend_the_final_transcript() {
+    let server = Server::new(settings(), |request| {
+        if !request.timestamps {
+            return Ok("Hi there.".to_owned().into());
+        }
+        let segment = |start, end, text: &str| Segment {
+            start,
+            end,
+            text: text.into(),
+        };
+        Ok(Timed {
+            language: "en".into(),
+            segments: vec![segment(0.0, 0.5, "Hi"), segment(0.62, 1.2, "there.")],
+        }
+        .into())
+    });
+    let ask = |data| {
+        let loud = chunk(16000, 1, 1, &[255]);
+        exchange(&server, &[event("transcribe", data), loud, stop()])
+    };
+    let plain = [event("transcript", json!({"text":"Hi there."}))];
+    assert_eq!(ask(json!({"language":"en"})), plain);
+    assert_eq!(ask(json!({"timestamps":false})), plain);
+    assert_eq!(
+        ask(json!({"timestamps":true})),
+        [event(
+            "transcript",
+            json!({"text":"Hi there.", "language":"en", "segments":[
+                {"start":0.0, "end":0.5, "text":"Hi"},
+                {"start":0.62, "end":1.2, "text":"there."}
+            ]})
+        )]
+    );
+    // Silence still reports that the server understood the request.
+    assert_eq!(
+        exchange(
+            &server,
+            &[
+                event("transcribe", json!({"timestamps":true})),
+                chunk(16000, 1, 1, &[128]),
+                stop()
+            ]
+        ),
+        [event(
+            "transcript",
+            json!({"text":"", "language":"auto", "segments":[]})
+        )]
     );
 }
 
