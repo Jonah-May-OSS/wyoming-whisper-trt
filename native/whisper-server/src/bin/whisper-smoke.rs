@@ -41,8 +41,17 @@ fn response(socket: TcpStream, kind: &str) -> Result<Value> {
 }
 
 fn send_audio(address: SocketAddr, format: &Value, pcm: &[u8]) -> Result<TcpStream> {
+    send_request(address, json!({"language": "en"}), format, pcm)
+}
+
+fn send_request(
+    address: SocketAddr,
+    request: Value,
+    format: &Value,
+    pcm: &[u8],
+) -> Result<TcpStream> {
     let mut socket = connect(address)?;
-    Event::new("transcribe", json!({"language": "en"}), vec![]).write(&mut socket)?;
+    Event::new("transcribe", request, vec![]).write(&mut socket)?;
     Event::new("audio-start", format.clone(), vec![]).write(&mut socket)?;
     for chunk in pcm.chunks(4096) {
         Event::new("audio-chunk", format.clone(), chunk.to_vec()).write(&mut socket)?;
@@ -60,6 +69,38 @@ fn transcript(socket: TcpStream) -> Result<String> {
         .as_str()
         .context("missing transcript text")?
         .to_owned())
+}
+
+fn is_command(text: &str) -> bool {
+    text.trim()
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case("turn on the living room lamp")
+}
+
+/// Check that a timed request returns the spoken command inside the recording.
+fn check_timestamps(address: SocketAddr, format: &Value, pcm: &[u8], seconds: f64) -> Result<()> {
+    let request = json!({"language": "en", "timestamps": true});
+    let mut speech = send_request(address, request, format, pcm)?;
+    stop(&mut speech)?;
+    let data = response(speech, "transcript")?;
+    println!("timestamps {data}");
+    ensure!(
+        data["text"].as_str().is_some_and(is_command),
+        "wrong timed text {data}"
+    );
+    let segments = data["segments"].as_array().context("missing segments")?;
+    ensure!(!segments.is_empty(), "no timed segments");
+    let mut previous = 0.0;
+    for segment in segments {
+        let start = segment["start"].as_f64().context("missing start")?;
+        let end = segment["end"].as_f64().context("missing end")?;
+        ensure!(
+            previous <= start && start < end && end <= seconds + 0.01,
+            "bad segment times {segment}"
+        );
+        previous = end;
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -90,12 +131,10 @@ fn main() -> Result<()> {
     stop(&mut speech)?;
     let text = transcript(speech)?;
     println!("{} recognized {text:?}", args.model);
-    ensure!(
-        text.trim()
-            .trim_end_matches('.')
-            .eq_ignore_ascii_case("turn on the living room lamp"),
-        "wrong command {text:?}"
-    );
+    ensure!(is_command(&text), "wrong command {text:?}");
+
+    let frame = f64::from(spec.sample_rate) * f64::from(spec.channels) * 2.0;
+    check_timestamps(args.address, &format, &pcm, pcm.len() as f64 / frame)?;
 
     let mut silence = send_audio(args.address, &format, &vec![0; pcm.len()])?;
     stop(&mut silence)?;
@@ -112,6 +151,6 @@ fn main() -> Result<()> {
         a == text && b == text,
         "concurrent results changed: {a:?}, {b:?}"
     );
-    println!("Discovery, speech, silence and concurrent requests passed.");
+    println!("Discovery, speech, timestamps, silence and concurrent requests passed.");
     Ok(())
 }
