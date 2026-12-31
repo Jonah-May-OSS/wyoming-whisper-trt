@@ -36,6 +36,12 @@ while the server is running.
   server sends `transcript-start`, one `transcript-chunk` for nonempty
   text, the final `transcript` and `transcript-stop`. These events follow
   `audio-stop`. They do not provide live partial decoding.
+- Add `"timestamps": true` to the `transcribe` event for subtitles. The final
+  `transcript` then also has the spoken `language` and `segments`, a list of
+  `start`, `end` and `text` with times in seconds from the start of the audio.
+  This mode detects the language when it is `auto`, ignores `--initial-prompt`
+  and decodes more slowly. `supports_timestamps` in the `info` event shows that
+  the server has it. Other requests, including Home Assistant's, are unchanged.
 - Set `--initial-prompt` to bias recognition toward names or vocabulary.
   An explicit language in the client request overrides `--language`.
   See [configuration](../../README.md#configuration) for silence settings.

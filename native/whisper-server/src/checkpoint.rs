@@ -86,7 +86,9 @@ impl Selection {
                 .map_or_else(|| "<workspace>".to_owned(), |mb| mb.to_string());
             bail!(
                 "missing engine checkpoint {}. Run the Whisper engine builder for this configuration.",
-                directory.join(format!("{prefix}{workspace}{suffix}")).display()
+                directory
+                    .join(format!("{prefix}{workspace}{suffix}"))
+                    .display()
             );
         };
         let load =

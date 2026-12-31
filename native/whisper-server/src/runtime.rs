@@ -9,7 +9,7 @@ use std::{
     path::Path,
     ptr::{null_mut, NonNull},
 };
-use whisper_text::Tokenizer;
+use whisper_text::{Segment, Tokenizer};
 use wtrt::{Checkpoint, Manifest};
 
 type Ptr = *mut c_void;
@@ -458,18 +458,20 @@ impl Model {
         sync(self.stream)?;
         result
     }
-    fn decode(
+    /// Transcribe with segment times. Returns the spoken language, text and segments.
+    pub fn transcribe_timed(
         &mut self,
         samples: &[f32],
         language: &str,
-        prompt: Option<&str>,
         threshold: f64,
-    ) -> Result<String> {
+    ) -> Result<(String, String, Vec<Segment>)> {
+        let result = self.decode_timed(samples, language, threshold);
+        sync(self.stream)?;
+        result
+    }
+    /// Upload the decoder prefix and bind it to the prefill engine.
+    fn bind_prompt(&self, ids: &[u32]) -> Result<()> {
         let d = &self.dims;
-        let ids = self
-            .tokenizer
-            .prompt(language, prompt, d.n_text_ctx + 1)
-            .map_err(anyhow::Error::msg)?;
         let n = ids.len();
         ensure!(n > 0 && n < d.n_text_ctx, "bad prompt length");
         let bytes: Vec<_> = ids
@@ -494,17 +496,139 @@ impl Model {
             false,
         )?;
         self.bind(2, c"logits", &self.logits, &[1, 1, v], false)?;
-        self.bind(2, c"sot_logits", &self.sot, &[1, 1, v], false)?;
-        self.mel
-            .run(samples, self.input.p as u64, self.input.bytes)?;
-        let r = self.plans.0.as_ptr();
-        // SAFETY: all contexts and their bound storage are owned by this worker.
-        for i in 0..3 {
+        self.bind(2, c"sot_logits", &self.sot, &[1, 1, v], false)
+    }
+    /// Enqueue the given engines in order.
+    fn run(&self, engines: std::ops::Range<i32>) -> Result<()> {
+        for i in engines {
+            // SAFETY: all contexts and their bound storage are owned by this worker.
             ensure!(
-                unsafe { trt_enqueue(r, i) },
+                unsafe { trt_enqueue(self.plans.0.as_ptr(), i) },
                 "inference failed in engine {i}"
             );
         }
+        Ok(())
+    }
+    /// Copy one row of logits to the host once the queued work finishes.
+    fn read_logits(&self, src: &Device, logits: &mut [f32]) -> Result<()> {
+        ensure!(size_of_val(logits) == src.bytes, "bad logits buffer");
+        // Wait on the stream first. A pageable readback would spin on the host.
+        sync(self.stream)?;
+        // SAFETY: the sizes match and the slice outlives the synchronized copy.
+        check(unsafe {
+            cudaMemcpyAsync(
+                logits.as_mut_ptr().cast(),
+                src.p,
+                src.bytes,
+                D2H,
+                self.stream,
+            )
+        })?;
+        sync(self.stream)
+    }
+    /// Apply the no-speech gate to the logits that follow the start token.
+    fn is_silent(&self, logits: &[f32], threshold: f64) -> bool {
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let sum: f64 = logits.iter().map(|&v| (v as f64 - max).exp()).sum();
+        (logits[self.tokenizer.no_speech() as usize] as f64 - max).exp() / sum >= threshold
+    }
+    /// Record the step graph on first use, then load the prefix into the KV cache.
+    fn start_steps(&mut self, first: u32, n: usize) -> Result<()> {
+        if !self.captured {
+            // Establish valid inputs before warming and recording the CUDA graph.
+            unsafe {
+                check(cudaMemsetAsync(self.position.p, 0, 8, self.stream))?;
+                check(cudaMemsetAsync(self.kv.p, 0, self.kv.bytes, self.stream))?;
+                ensure!(
+                    trt_step(self.plans.0.as_ptr(), self.token.p, self.next.p, true),
+                    "step graph capture failed"
+                );
+            }
+            self.token
+                .upload(&i64::from(first).to_le_bytes(), self.stream)?;
+            self.captured = true;
+        }
+        check(unsafe { cudaMemsetAsync(self.kv.p, 0, self.kv.bytes, self.stream) })?;
+        self.scatter(&self.prompt_kv, 0, n)
+    }
+    /// The timestamp rules need each step's logits, so this path cannot use the
+    /// engine's own token choice or issue a speculative step.
+    fn decode_timed(
+        &mut self,
+        samples: &[f32],
+        language: &str,
+        threshold: f64,
+    ) -> Result<(String, String, Vec<Segment>)> {
+        let mut language = whisper_text::language_code(language);
+        let mut ids = self
+            .tokenizer
+            .timed_prompt(&language)
+            .map_err(anyhow::Error::msg)?;
+        self.bind_prompt(&ids)?;
+        self.mel
+            .run(samples, self.input.p as u64, self.input.bytes)?;
+        self.run(0..3)?;
+        let mut logits = vec![0f32; self.dims.n_vocab];
+        self.read_logits(&self.sot, &mut logits)?;
+        let detect = language == "auto" || self.tokenizer.is_english_only();
+        if detect {
+            language = self
+                .tokenizer
+                .detect_language(&logits)
+                .context("no language logits")?
+                .to_owned();
+        }
+        if threshold <= 1.0 && self.is_silent(&logits, threshold) {
+            return Ok((language, String::new(), vec![]));
+        }
+        if detect && !self.tokenizer.is_english_only() {
+            // The encoder output is unchanged. Only the prefix needs another pass.
+            ids = self
+                .tokenizer
+                .timed_prompt(&language)
+                .map_err(anyhow::Error::msg)?;
+            self.bind_prompt(&ids)?;
+            self.run(2..3)?;
+        }
+        self.read_logits(&self.logits, &mut logits)?;
+        let n = ids.len();
+        let mut token = self.tokenizer.next_timed(&logits, &[]);
+        self.start_steps(token, n)?;
+        let mut out = Vec::new();
+        while token != self.tokenizer.eot() {
+            let at = n + out.len();
+            out.push(token);
+            // Like decode(), keep what fits in the model's context.
+            if at >= self.dims.n_text_ctx {
+                break;
+            }
+            // The step graph leaves the engine's own choice in this buffer.
+            self.token
+                .upload(&i64::from(token).to_le_bytes(), self.stream)?;
+            self.issue(at, 0)?;
+            self.read_logits(&self.logits, &mut logits)?;
+            token = self.tokenizer.next_timed(&logits, &out);
+        }
+        let duration = samples.len() as f64 / 16_000.0;
+        let (text, segments) = self.tokenizer.segments(&out, duration);
+        Ok((language, text, segments))
+    }
+    fn decode(
+        &mut self,
+        samples: &[f32],
+        language: &str,
+        prompt: Option<&str>,
+        threshold: f64,
+    ) -> Result<String> {
+        let ids = self
+            .tokenizer
+            .prompt(language, prompt, self.dims.n_text_ctx + 1)
+            .map_err(anyhow::Error::msg)?;
+        let n = ids.len();
+        self.bind_prompt(&ids)?;
+        self.mel
+            .run(samples, self.input.p as u64, self.input.bytes)?;
+        self.run(0..3)?;
         // A pageable readback can spin on the host throughout the encoder.
         // Reuse a pinned slot and its blocking event until prefill finishes.
         let slot = &self.slots[0];
@@ -518,41 +642,16 @@ impl Model {
             ))?;
             check(cudaEventRecord(slot.event, self.stream))?;
         }
-        let first = i64::from(slot.collect()?);
+        let mut token = slot.collect()?;
         if threshold <= 1.0 {
-            let mut logits = vec![0f32; d.n_vocab];
-            unsafe {
-                check(cudaMemcpyAsync(
-                    logits.as_mut_ptr().cast(),
-                    self.sot.p,
-                    self.sot.bytes,
-                    D2H,
-                    self.stream,
-                ))?;
-                sync(self.stream)?;
-            }
-            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-            let sum: f64 = logits.iter().map(|&v| (v as f64 - max).exp()).sum();
-            if (logits[self.tokenizer.no_speech() as usize] as f64 - max).exp() / sum >= threshold {
+            let mut logits = vec![0f32; self.dims.n_vocab];
+            self.read_logits(&self.sot, &mut logits)?;
+            if self.is_silent(&logits, threshold) {
                 return Ok(String::new());
             }
         }
-        if !self.captured {
-            // Establish valid inputs before warming and recording the CUDA graph.
-            unsafe {
-                check(cudaMemsetAsync(self.position.p, 0, 8, self.stream))?;
-                check(cudaMemsetAsync(self.kv.p, 0, self.kv.bytes, self.stream))?;
-                ensure!(
-                    trt_step(r, self.token.p, self.next.p, true),
-                    "step graph capture failed"
-                );
-            }
-            self.token.upload(&first.to_le_bytes(), self.stream)?;
-            self.captured = true;
-        }
-        check(unsafe { cudaMemsetAsync(self.kv.p, 0, self.kv.bytes, self.stream) })?;
-        self.scatter(&self.prompt_kv, 0, n)?;
-        let mut token = u32::try_from(first)?;
+        self.start_steps(token, n)?;
+        let d = &self.dims;
         let mut out = Vec::new();
         let mut issued = 0;
         while token != self.tokenizer.eot() {

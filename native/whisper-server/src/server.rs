@@ -13,6 +13,7 @@ use std::{
     thread,
     time::Duration,
 };
+use whisper_text::Segment;
 use wyoming_wire::Event;
 
 pub struct Settings {
@@ -32,6 +33,26 @@ pub struct Request {
     pub language: String,
     pub initial_prompt: Option<String>,
     pub no_speech_threshold: f64,
+    /// Return segment times and the language along with the text.
+    pub timestamps: bool,
+}
+
+#[derive(Default)]
+pub struct Transcript {
+    pub text: String,
+    /// Present for requests with timestamps.
+    pub timed: Option<Timed>,
+}
+
+pub struct Timed {
+    pub language: String,
+    pub segments: Vec<Segment>,
+}
+
+impl From<String> for Transcript {
+    fn from(text: String) -> Self {
+        Self { text, timed: None }
+    }
 }
 
 fn event(kind: &str, data: Value) -> Event {
@@ -48,6 +69,7 @@ fn discovery(config: &Settings) -> Event {
                 "attribution": {"name": "NVIDIA-AI-IOT","url": "https://github.com/NVIDIA-AI-IOT/whisper_trt"},
                 "installed": true, "version": config.version,
                 "supports_transcript_streaming": config.streaming,
+                "supports_timestamps": true,
                 "requires_external_vad": true, "prefers_auto_gain_enabled": true,
                 "prefers_noise_reduction_enabled": true,
                 "models": [{
@@ -64,9 +86,9 @@ fn transcript(
     writer: &mut impl Write,
     streaming: bool,
     language: &str,
-    text: &str,
+    result: &Transcript,
 ) -> io::Result<()> {
-    let text = text.trim();
+    let text = result.text.trim();
     if streaming {
         event("transcript-start", json!({"language":language})).write(writer)?;
         if !text.is_empty() {
@@ -74,7 +96,16 @@ fn transcript(
         }
     }
     // Home Assistant still waits for this event in streaming mode.
-    event("transcript", json!({"text":text})).write(writer)?;
+    let mut data = json!({"text":text});
+    if let Some(timed) = &result.timed {
+        data["language"] = json!(timed.language);
+        data["segments"] = timed
+            .segments
+            .iter()
+            .map(|s| json!({"start":s.start,"end":s.end,"text":s.text}))
+            .collect();
+    }
+    event("transcript", data).write(writer)?;
     if streaming {
         event("transcript-stop", json!({})).write(writer)?;
     }
@@ -87,7 +118,7 @@ struct Server<F> {
     transcribe: F,
 }
 
-impl<F: Fn(Request) -> Result<String>> Server<F> {
+impl<F: Fn(Request) -> Result<Transcript>> Server<F> {
     fn new(config: Settings, transcribe: F) -> Self {
         let info = discovery(&config);
         Self {
@@ -97,9 +128,19 @@ impl<F: Fn(Request) -> Result<String>> Server<F> {
         }
     }
 
+    /// The language of audio the model never heard.
+    fn reported_language(&self, hint: &str) -> String {
+        match self.config.languages.as_slice() {
+            // English-only checkpoints ignore the hint.
+            [only] => only.clone(),
+            _ => whisper_text::language_code(hint),
+        }
+    }
+
     fn connection(&self, mut reader: impl BufRead, mut writer: impl Write) -> Result<()> {
         let config = &self.config;
         let mut language = config.language.clone();
+        let mut timestamps = false;
         let mut audio = Audio::default();
         while let Some(frame) = Event::read(&mut reader)? {
             match frame.kind.as_str() {
@@ -108,6 +149,7 @@ impl<F: Fn(Request) -> Result<String>> Server<F> {
                     if let Some(code) = frame.data["language"].as_str().filter(|s| !s.is_empty()) {
                         language = code.to_owned();
                     }
+                    timestamps = frame.data["timestamps"] == true;
                 }
                 "audio-start" => audio = Audio::default(),
                 "audio-chunk" => {
@@ -130,17 +172,24 @@ impl<F: Fn(Request) -> Result<String>> Server<F> {
                     let result = if config.silence_rms_threshold > 0.0
                         && audio::rms(&samples) < config.silence_rms_threshold
                     {
-                        Ok(String::new())
+                        Ok(Transcript {
+                            text: String::new(),
+                            timed: timestamps.then(|| Timed {
+                                language: self.reported_language(&language),
+                                segments: vec![],
+                            }),
+                        })
                     } else {
                         (self.transcribe)(Request {
                             audio: samples,
                             language: language.clone(),
                             initial_prompt: config.initial_prompt.clone(),
                             no_speech_threshold: config.no_speech_threshold,
+                            timestamps,
                         })
                     };
-                    let text = match result {
-                        Ok(text) => text,
+                    let result = match result {
+                        Ok(result) => result,
                         Err(e) => {
                             // Never let a diagnostic become a recognized voice command.
                             event(
@@ -148,10 +197,10 @@ impl<F: Fn(Request) -> Result<String>> Server<F> {
                                 json!({"code":"RuntimeError","text":format!("{e:#}")}),
                             )
                             .write(&mut writer)?;
-                            String::new()
+                            Transcript::default()
                         }
                     };
-                    transcript(&mut writer, config.streaming, &language, &text)?;
+                    transcript(&mut writer, config.streaming, &language, &result)?;
                     break;
                 }
                 _ => {}
@@ -164,7 +213,7 @@ impl<F: Fn(Request) -> Result<String>> Server<F> {
 pub fn serve(
     uri: &str,
     settings: Settings,
-    transcribe: impl Fn(Request) -> Result<String> + Send + Sync + 'static,
+    transcribe: impl Fn(Request) -> Result<Transcript> + Send + Sync + 'static,
 ) -> Result<()> {
     let server = Arc::new(Server::new(settings, transcribe));
     if uri == "stdio://" {
@@ -213,7 +262,7 @@ fn listen<F, S, R, W>(
     split: impl Fn(S) -> io::Result<(R, W)>,
 ) -> Result<()>
 where
-    F: Fn(Request) -> Result<String> + Send + Sync + 'static,
+    F: Fn(Request) -> Result<Transcript> + Send + Sync + 'static,
     R: Read + Send + 'static,
     W: Write + Send + 'static,
 {
@@ -228,7 +277,7 @@ where
                         | io::ErrorKind::ConnectionReset
                 ) =>
             {
-                continue
+                continue;
             }
             Err(e) => return Err(e.into()),
         };

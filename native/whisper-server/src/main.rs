@@ -70,7 +70,10 @@ struct Args {
     #[arg(long, requires = "clips")]
     out: Option<PathBuf>,
 }
-type Job = (server::Request, mpsc::SyncSender<Result<String>>);
+type Job = (
+    server::Request,
+    mpsc::SyncSender<Result<server::Transcript>>,
+);
 fn main() -> Result<()> {
     let args = Args::parse();
     let start = Instant::now();
@@ -154,12 +157,24 @@ fn main() -> Result<()> {
                 return;
             }
             for (req, reply) in rx {
-                let _ = reply.send(model.transcribe(
-                    &req.audio,
-                    &req.language,
-                    req.initial_prompt.as_deref(),
-                    req.no_speech_threshold,
-                ));
+                let result = if req.timestamps {
+                    model
+                        .transcribe_timed(&req.audio, &req.language, req.no_speech_threshold)
+                        .map(|(language, text, segments)| server::Transcript {
+                            text,
+                            timed: Some(server::Timed { language, segments }),
+                        })
+                } else {
+                    model
+                        .transcribe(
+                            &req.audio,
+                            &req.language,
+                            req.initial_prompt.as_deref(),
+                            req.no_speech_threshold,
+                        )
+                        .map(Into::into)
+                };
+                let _ = reply.send(result);
             }
         })?;
     let (model, languages) = status.recv().context("worker failed at startup")??;
